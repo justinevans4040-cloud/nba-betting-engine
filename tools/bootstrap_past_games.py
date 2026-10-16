@@ -193,6 +193,8 @@ def collect_games(seasons: range, sleep_s: float) -> list[dict]:
 def _consensus_home_spread(event_id: str, home_abbr: str) -> float | None:
     """Median home spread across every free ESPN sportsbook provider for the event."""
     index = get_json(ODDS_INDEX.format(eid=event_id)) or {}
+    if int(index.get("count") or 0) <= 0:
+        return None
     spreads: list[float] = []
     for item in index.get("items") or []:
         ref = item.get("$ref")
@@ -218,7 +220,7 @@ def _consensus_home_spread(event_id: str, home_abbr: str) -> float | None:
     return float((spreads[mid - 1] + spreads[mid]) / 2.0)
 
 
-def attach_odds(games: list[dict], sleep_s: float) -> list[dict]:
+def attach_odds(games: list[dict], sleep_s: float, checkpoint: Path | None = None) -> list[dict]:
     out = []
     for i, g in enumerate(games, 1):
         spread = _consensus_home_spread(g["id"], g["home_abbr"])
@@ -232,6 +234,9 @@ def attach_odds(games: list[dict], sleep_s: float) -> list[dict]:
         out.append(row)
         if i % 100 == 0:
             print(f"odds progress {i}/{len(games)} kept={len(out)}", flush=True)
+            if checkpoint is not None and out:
+                write_csv(to_history_rows(out), checkpoint)
+                print(f"checkpoint wrote {len(out)} games -> {checkpoint}", flush=True)
         time.sleep(sleep_s)
     return out
 
@@ -280,18 +285,30 @@ def main() -> int:
         type=Path,
         default=Path.home() / ".local/share/odin-lineforge-nba/data/past_games.csv",
     )
-    p.add_argument("--start-season", type=int, default=1996)
+    # ESPN free odds for completed games are sparse/absent before ~2018-19.
+    # Default window is the era that actually returns closing lines.
+    p.add_argument("--start-season", type=int, default=2018)
     p.add_argument("--end-season", type=int, default=2025)
-    p.add_argument("--sleep", type=float, default=0.05)
-    p.add_argument("--skip-odds-sleep", type=float, default=0.05)
+    p.add_argument("--sleep", type=float, default=0.03)
+    p.add_argument("--skip-odds-sleep", type=float, default=0.03)
     args = p.parse_args()
 
     games = collect_games(range(args.start_season, args.end_season + 1), args.sleep)
-    print(f"collected_unique={len(games)}", flush=True)
-    with_odds = attach_odds(games, args.skip_odds_sleep)
+    print(f"collected_unique={len(games)} seasons={args.start_season}..{args.end_season}", flush=True)
+    checkpoint = args.out.with_suffix(".partial.csv")
+    with_odds = attach_odds(games, args.skip_odds_sleep, checkpoint=checkpoint)
     print(f"with_closing_odds={len(with_odds)}", flush=True)
+    if len(with_odds) < 300:
+        print(
+            f"FAIL: only {len(with_odds)} games with closing odds "
+            "(need ~300+ for neural gate). Not replacing live CSV.",
+            flush=True,
+        )
+        return 2
     rows = to_history_rows(with_odds)
     write_csv(rows, args.out)
+    if checkpoint.exists():
+        checkpoint.unlink()
     print(f"wrote {len(rows)} rows -> {args.out}", flush=True)
     return 0
 
