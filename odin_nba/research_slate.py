@@ -19,15 +19,21 @@ from .research_injuries import (
 from .research_odds import consensus, covers_consensus_hint, fetch_event_books, scoreboard_events
 
 
-def _ratings_stub(name: str, abbr: str, net: float = 0.0) -> dict[str, Any]:
-    # Research layer fills net from rolling history when available; engine still needs structure.
+def _team_block(
+    name: str,
+    abbr: str,
+    ratings: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Engine team object: real ESPN/form ratings when present, else neutral stub."""
+    src = (ratings or {}).get(abbr) or {}
+    net = float(src.get("net_rtg", 0.0))
     return {
-        "name": name,
+        "name": src.get("name") or name,
         "abbr": abbr,
-        "net_rtg": net,
-        "off_rtg": 112.0 + net / 2,
-        "def_rtg": 112.0 - net / 2,
-        "pace": 100.0,
+        "net_rtg": float(src.get("net_rtg", net)),
+        "off_rtg": float(src.get("off_rtg", 112.0 + net / 2)),
+        "def_rtg": float(src.get("def_rtg", 112.0 - net / 2)),
+        "pace": float(src.get("pace", 100.0)),
     }
 
 
@@ -36,9 +42,22 @@ def build_research_pack(
     *,
     fantasy_season: int = 2025,
     history_nets: dict[str, float] | None = None,
+    team_ratings: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Wide look for one slate date: books, injuries, fantasy, news."""
+    """Wide look for one slate date: books, injuries, fantasy, news, ratings."""
     history_nets = history_nets or {}
+    team_ratings = dict(team_ratings or {})
+    # Allow callers to pass only nets; fold into rating stubs.
+    for abbr, net in history_nets.items():
+        if abbr not in team_ratings:
+            team_ratings[abbr] = {
+                "name": abbr,
+                "abbr": abbr,
+                "net_rtg": float(net),
+                "off_rtg": 112.0 + float(net) / 2,
+                "def_rtg": 112.0 - float(net) / 2,
+                "pace": 100.0,
+            }
     id_map = team_id_to_abbr()
     fantasy = fetch_fantasy_board(fantasy_season, id_to_abbr=id_map)
     if sum(len(v) for v in fantasy.values()) < 50:
@@ -46,6 +65,8 @@ def build_research_pack(
 
     league_inj = fetch_league_injuries()
     events = scoreboard_events(dates)
+    # Slate calendar date for rest (YYYYMMDD -> YYYY-MM-DD)
+    as_of = f"{dates[:4]}-{dates[4:6]}-{dates[6:8]}" if len(dates) == 8 and dates.isdigit() else dates
     packs = []
     for ev in events:
         home_abbr = ev["home"]["abbr"]
@@ -67,8 +88,8 @@ def build_research_pack(
         away_fantasy = fantasy.get(away_abbr, [])
         prop = top_prop_candidate(home_fantasy, "points") or top_prop_candidate(away_fantasy, "points")
 
-        home_net = float(history_nets.get(home_abbr, 0.0))
-        away_net = float(history_nets.get(away_abbr, 0.0))
+        home_rt = team_ratings.get(home_abbr) or {}
+        away_rt = team_ratings.get(away_abbr) or {}
         inj_net = injury_net_for(home_abbr, away_abbr, inj_board)
         n_net = news_points(home_news) - news_points(away_news)
 
@@ -77,10 +98,10 @@ def build_research_pack(
             packs.append({"event": ev, "game": None, "skip_reason": "no_consensus_spread"})
             continue
         game = {
-            "home_team": _ratings_stub(ev["home"]["name"], home_abbr, home_net),
-            "away_team": _ratings_stub(ev["away"]["name"], away_abbr, away_net),
-            "home_rest": 1,
-            "away_rest": 1,
+            "home_team": _team_block(ev["home"]["name"], home_abbr, team_ratings),
+            "away_team": _team_block(ev["away"]["name"], away_abbr, team_ratings),
+            "home_rest": float(home_rt.get("rest_days", 1)),
+            "away_rest": float(away_rt.get("rest_days", 1)),
             "home_travel_miles": 0,
             "away_travel_miles": 0,
             "vegas_spread": float(cons["home_spread"]),
@@ -98,7 +119,18 @@ def build_research_pack(
                 "news_net": n_net,
                 "fantasy_home_top": home_fantasy[:8],
                 "fantasy_away_top": away_fantasy[:8],
-                "sources": ["espn_scoreboard", "espn_odds_providers", "espn_injuries", "espn_fantasy", "covers.com"],
+                "ratings_as_of": as_of,
+                "home_form_games": home_rt.get("form_games"),
+                "away_form_games": away_rt.get("form_games"),
+                "sources": [
+                    "espn_scoreboard",
+                    "espn_odds_providers",
+                    "espn_injuries",
+                    "espn_fantasy",
+                    "espn_team_stats",
+                    "schedule_form",
+                    "covers.com",
+                ],
             },
         }
         if cons.get("total") is not None:
