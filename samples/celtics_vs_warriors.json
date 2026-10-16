@@ -1,0 +1,44 @@
+{
+  "home_team": {
+    "name": "Boston Celtics",
+    "net_rtg": 8.5,
+    "off_rtg": 119.5,
+    "def_rtg": 111.0,
+    "pace": 98.2
+  },
+  "away_team": {
+    "name": "Golden State Warriors",
+    "net_rtg": 3.1,
+    "off_rtg": 115.2,
+    "def_rtg": 112.1,
+    "pace": 100.5
+  },
+  "home_rest": 2,
+  "away_rest": 0,
+  "home_travel_miles": 0,
+  "away_travel_miles": 2700,
+  "vegas_spread": -6.5,
+  "spread_odds_home": -110,
+  "spread_odds_away": -110,
+  "vegas_total": 231.5,
+  "total_over_odds": -110,
+  "total_under_odds": -110,
+  "moneyline_home": -260,
+  "moneyline_away": 215,
+  "home_injuries": [
+    {"player": "Kristaps Porzingis", "tier": "STARTER", "status": "QUESTIONABLE"}
+  ],
+  "away_injuries": [
+    {"player": "Stephen Curry", "tier": "MVP_SUPERSTAR", "status": "OUT"}
+  ],
+  "home_news": ["Celtics fully rested after dominant home win streak."],
+  "away_news": ["Warriors traveling on fatigued b2b schedule following overtime loss."],
+  "sample_player_prop": {
+    "player_name": "Jayson Tatum",
+    "stat": "points",
+    "line": 27.5,
+    "projected_stat": 29.8,
+    "over_odds": -115,
+    "under_odds": -105
+  }
+}
