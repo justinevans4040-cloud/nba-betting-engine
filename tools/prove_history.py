@@ -1,4 +1,4 @@
-"""Prove past_games.csv calibrates and (optionally) enables the neural net."""
+"""Prove past_games.csv calibrates and enables the neural net."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# Prefer LIVE app tree when present on Ichabod; else repo checkout.
+LIVE_APP = Path.home() / ".local/share/odin-lineforge-nba/app"
+ROOT = LIVE_APP if (LIVE_APP / "odin_nba").is_dir() else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from odin_nba.engine import LineForgeNBA  # noqa: E402
@@ -44,7 +46,9 @@ def main() -> int:
     if n < 300:
         print("FAIL: need ~300+ games")
         return 2
-    # Neural may stay off if it fails holdout — that is honest, not a hard fail.
+    if not r.enabled:
+        print("WARN: history loaded but neural stayed off")
+        return 1
     print("PASS history wired")
     return 0
 
