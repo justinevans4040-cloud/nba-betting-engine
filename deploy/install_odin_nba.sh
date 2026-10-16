@@ -4,7 +4,7 @@
 # systemd timers, Tailscale Funnel, or any port.
 set -euo pipefail
 
-BUILD_ID="fcf080b98b05"
+BUILD_ID="b16a02094ae0"
 ROOT="$HOME/.local/share/odin-lineforge-nba"
 APP="$ROOT/app"
 DATA="$ROOT/data"
@@ -839,6 +839,653 @@ def project_game(
         "total": home_score + away_score,
         "pace": pace,
     }
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/research_fantasy.py" <<'ODIN_NBA_FILE_END'
+"""Fantasy player projections per team (free ESPN Fantasy basketball feed)."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from collections import defaultdict
+from typing import Any
+
+from .research_http import UA
+
+FANTASY_DEFAULTS = (
+    "https://lm-api-reads.fantasy.espn.com/apis/v3/games/fba/seasons/{season}"
+    "/segments/0/leaguedefaults/1?view=kona_player_info"
+)
+
+STAT_POINTS = "0"
+STAT_REBOUNDS = "6"
+STAT_ASSISTS = "3"
+STAT_THREES = "17"
+STAT_STEALS = "2"
+STAT_BLOCKS = "1"
+STAT_TURNOVERS = "11"
+STAT_MINUTES = "28"
+
+
+def _num(stats_map: dict, *keys: str) -> float | None:
+    for key in keys:
+        if key in stats_map:
+            try:
+                return float(stats_map[key])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _get_fantasy_json(season: int) -> dict | list:
+    url = FANTASY_DEFAULTS.format(season=season)
+    filt = {
+        "players": {
+            "limit": 1000,
+            "sortPercOwned": {"sortPriority": 1, "sortAsc": False},
+        }
+    }
+    req = urllib.request.Request(
+        url,
+        headers={
+            **UA,
+            "X-Fantasy-Filter": json.dumps(filt),
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.load(resp)
+
+
+def _best_stat_block(player_wrap: dict) -> dict[str, Any]:
+    """Prefer season-average rows (scoringPeriodId 0) over single-game lines."""
+    blocks = (player_wrap.get("player") or {}).get("stats") or []
+    scored: list[tuple[int, dict]] = []
+    for block in blocks:
+        raw = block.get("averageStats") or block.get("stats") or {}
+        if not raw or "0" not in raw:
+            continue
+        score = len(raw)
+        if block.get("scoringPeriodId") in (0, None):
+            score += 100
+        if int(block.get("statSplitTypeId") or 0) in (0, 1, 2, 3):
+            score += 25
+        if block.get("externalId") and str(block.get("externalId")).isdigit() and len(str(block.get("externalId"))) > 6:
+            score -= 50  # single game ids
+        scored.append((score, {"meta": block, "averageStats": raw}))
+    if not scored:
+        return {"meta": {}, "averageStats": {}}
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[0][1]
+
+
+def fetch_fantasy_board(season: int = 2025, id_to_abbr: dict[str, str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Return {team_abbr: [player projection dicts...]} sorted by projected points."""
+    id_to_abbr = id_to_abbr or {}
+    try:
+        data = _get_fantasy_json(season)
+    except Exception as exc:  # noqa: BLE001
+        print(f"fantasy warn season={season}: {exc}", flush=True)
+        data = {}
+    players = data if isinstance(data, list) else (data or {}).get("players") or []
+    by_team: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for wrap in players:
+        pl = wrap.get("player") or {}
+        pro = pl.get("proTeamId")
+        team_abbr = pl.get("proTeamAbbreviation") or id_to_abbr.get(str(pro or ""), str(pro or "FA"))
+        block = _best_stat_block(wrap)
+        avg = block["averageStats"]
+        pts = _num(avg, STAT_POINTS)
+        name = pl.get("fullName") or f"{pl.get('firstName', '')} {pl.get('lastName', '')}".strip()
+        if not name or pts is None:
+            continue
+        by_team[str(team_abbr)].append(
+            {
+                "player_id": wrap.get("id") or pl.get("id"),
+                "name": name,
+                "team_id": pro,
+                "team": team_abbr,
+                "injury_status": pl.get("injuryStatus"),
+                "projected": {
+                    "points": pts,
+                    "rebounds": _num(avg, STAT_REBOUNDS),
+                    "assists": _num(avg, STAT_ASSISTS),
+                    "threes": _num(avg, STAT_THREES, "13"),
+                    "steals": _num(avg, STAT_STEALS),
+                    "blocks": _num(avg, STAT_BLOCKS),
+                    "turnovers": _num(avg, STAT_TURNOVERS),
+                    "minutes": _num(avg, STAT_MINUTES, "40"),
+                },
+                "default_position": pl.get("defaultPositionId"),
+                "source": "espn_fantasy",
+            }
+        )
+    for rows in by_team.values():
+        rows.sort(
+            key=lambda r: (r["projected"]["points"] is not None, r["projected"]["points"] or -1),
+            reverse=True,
+        )
+    return dict(by_team)
+
+
+def top_prop_candidate(team_board: list[dict[str, Any]], stat: str = "points") -> dict[str, Any] | None:
+    ranked = [p for p in team_board if (p.get("projected") or {}).get(stat) is not None]
+    if not ranked:
+        return None
+    ranked.sort(key=lambda p: p["projected"][stat], reverse=True)
+    best = ranked[0]
+    return {
+        "player_name": best["name"],
+        "stat": stat,
+        "projected_stat": best["projected"][stat],
+        "line": None,
+        "source": "espn_fantasy",
+    }
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/research_http.py" <<'ODIN_NBA_FILE_END'
+"""Shared HTTP helpers for free public sports feeds (no paid odds APIs)."""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+
+UA = {"User-Agent": "Mozilla/5.0 ODIN-LineForge-NBA-research"}
+
+
+def get_json(url: str, retries: int = 3, timeout: float = 45.0) -> dict | list | None:
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 400):
+                return None
+            last = exc
+            time.sleep(0.35 * (attempt + 1))
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(0.35 * (attempt + 1))
+    if last:
+        print(f"research_http warn: {url} -> {last}", flush=True)
+    return None
+
+
+def get_text(url: str, retries: int = 2, timeout: float = 45.0) -> str | None:
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(0.35 * (attempt + 1))
+    if last:
+        print(f"research_http warn: {url} -> {last}", flush=True)
+    return None
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/research_injuries.py" <<'ODIN_NBA_FILE_END'
+"""NBA injury reports from free ESPN endpoints (league + per-event summary)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .availability import STATUS_WEIGHT, injury_points
+from .research_http import get_json
+
+LEAGUE_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={eid}"
+TEAMS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
+
+
+def team_id_to_abbr() -> dict[str, str]:
+    data = get_json(TEAMS) or {}
+    out: dict[str, str] = {}
+    for sport in data.get("sports") or []:
+        for league in sport.get("leagues") or []:
+            for wrap in league.get("teams") or []:
+                team = wrap.get("team") or {}
+                tid = str(team.get("id") or "")
+                abbr = team.get("abbreviation") or ""
+                if tid and abbr:
+                    out[tid] = abbr
+    return out
+
+
+def _guess_tier(athlete: dict) -> str:
+    # ESPN does not always expose star tier; default STARTER for listed guys, ROTATION otherwise.
+    pos = str(athlete.get("position") or athlete.get("position", {}).get("abbreviation") if isinstance(athlete.get("position"), dict) else "")
+    if athlete.get("starter"):
+        return "STARTER"
+    if pos.upper() in {"G", "F", "C", "PG", "SG", "SF", "PF"}:
+        return "STARTER"
+    return "ROTATION"
+
+
+def _norm_status(raw: str | None) -> str:
+    s = (raw or "OUT").upper()
+    for key in STATUS_WEIGHT:
+        if key in s:
+            return key
+    if "DAY" in s:
+        return "QUESTIONABLE"
+    return "OUT"
+
+
+def fetch_league_injuries() -> dict[str, list[dict[str, Any]]]:
+    """{team_abbr: [{player, status, tier, detail}]}"""
+    data = get_json(LEAGUE_INJURIES) or {}
+    id_map = team_id_to_abbr()
+    by_team: dict[str, list[dict[str, Any]]] = {}
+    # ESPN shape: {injuries: [ {team, injuries: [...] } ]} or teams list
+    blocks = data.get("injuries") or data.get("items") or []
+    if not blocks and isinstance(data, dict):
+        # alternate: sports->leagues->teams
+        for sport in data.get("sports") or []:
+            for league in sport.get("leagues") or []:
+                blocks.extend(league.get("teams") or [])
+    for block in blocks:
+        team = block.get("team") or {}
+        abbr = team.get("abbreviation") or id_map.get(str(team.get("id") or ""), "")
+        if not abbr:
+            # some payloads nest differently
+            abbr = id_map.get(str(block.get("id") or ""), "UNK")
+        rows = []
+        for inj in block.get("injuries") or block.get("items") or []:
+            athlete = inj.get("athlete") or inj.get("player") or {}
+            status = _norm_status(inj.get("status") or inj.get("type") or inj.get("longComment"))
+            rows.append(
+                {
+                    "player": athlete.get("displayName") or athlete.get("fullName") or "Unknown",
+                    "status": status,
+                    "tier": _guess_tier(athlete),
+                    "detail": inj.get("longComment") or inj.get("shortComment") or inj.get("description"),
+                    "source": "espn_injuries",
+                }
+            )
+        if abbr:
+            by_team.setdefault(abbr, []).extend(rows)
+    return by_team
+
+
+def fetch_event_injuries(event_id: str) -> dict[str, list[dict[str, Any]]]:
+    summary = get_json(SUMMARY.format(eid=event_id)) or {}
+    by_team: dict[str, list[dict[str, Any]]] = {}
+    for block in summary.get("injuries") or []:
+        team = block.get("team") or {}
+        abbr = team.get("abbreviation") or ""
+        rows = []
+        for inj in block.get("injuries") or []:
+            athlete = inj.get("athlete") or {}
+            rows.append(
+                {
+                    "player": athlete.get("displayName") or "Unknown",
+                    "status": _norm_status(inj.get("status")),
+                    "tier": _guess_tier(athlete),
+                    "detail": inj.get("longComment") or inj.get("description"),
+                    "source": "espn_summary",
+                }
+            )
+        if abbr:
+            by_team[abbr] = rows
+    return by_team
+
+
+def injury_net_for(home_abbr: str, away_abbr: str, board: dict[str, list[dict[str, Any]]]) -> float:
+    """Points of home margin: home injuries hurt home, away injuries help home."""
+    home_list = board.get(home_abbr, [])
+    away_list = board.get(away_abbr, [])
+    return injury_points(away_list) - injury_points(home_list)
+
+
+def news_from_summary(event_id: str) -> dict[str, list[str]]:
+    summary = get_json(SUMMARY.format(eid=event_id)) or {}
+    articles = (summary.get("news") or {}).get("articles") or []
+    headlines = [a.get("headline") or a.get("description") or "" for a in articles if a]
+    headlines = [h for h in headlines if h]
+    # Split is weak without team tagging; return shared pool for both sides.
+    return {"shared": headlines[:12]}
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/research_odds.py" <<'ODIN_NBA_FILE_END'
+"""Multi-book NBA lines from free public feeds (ESPN providers + consensus pages).
+
+Maps book names Justin cares about when ESPN exposes them (DraftKings, ESPN BET,
+etc.). Caesars / BetMGM appear when those provider IDs are present on the event.
+No paid Odds API keys.
+"""
+
+from __future__ import annotations
+
+import re
+import statistics
+from typing import Any
+
+from .research_http import get_json, get_text
+
+SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={dates}"
+ODDS_INDEX = (
+    "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/"
+    "{eid}/competitions/{eid}/odds"
+)
+
+# ESPN provider id → friendly book label
+PROVIDER_LABELS = {
+    "58": "espn_bet",
+    "59": "espn_bet_live",
+    "100": "draftkings",
+    "31": "caesars",
+    "36": "betmgm",
+    "37": "fanduel",
+    "41": "williamhill",
+    "45": "betrivers",
+    "98": "hard_rock",
+}
+
+
+def _home_spread_from_odds(odds: dict, home_abbr: str) -> float | None:
+    home = odds.get("homeTeamOdds") or {}
+    for bucket in ("close", "current", "open"):
+        block = home.get(bucket) or {}
+        ps = block.get("pointSpread") or {}
+        raw = ps.get("american") or ps.get("alternateDisplayValue")
+        if raw is not None and str(raw).strip() != "":
+            try:
+                return float(str(raw).replace("+", ""))
+            except ValueError:
+                pass
+    details = (odds.get("details") or "").strip()
+    if not details or not home_abbr:
+        return None
+    parts = details.replace(":", " ").split()
+    if len(parts) < 2:
+        return None
+    fav = parts[0].upper()
+    try:
+        line = float(parts[1].replace("+", ""))
+    except ValueError:
+        return None
+    if fav == home_abbr.upper():
+        return line if line < 0 else -abs(line)
+    return -line if line < 0 else abs(line)
+
+
+def _total_from_odds(odds: dict) -> float | None:
+    raw = odds.get("overUnder")
+    try:
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_event_books(event_id: str, home_abbr: str) -> list[dict[str, Any]]:
+    """Return one row per sportsbook offering for this ESPN event."""
+    index = get_json(ODDS_INDEX.format(eid=event_id)) or {}
+    books: list[dict[str, Any]] = []
+    for item in index.get("items") or []:
+        ref = item.get("$ref")
+        if not ref:
+            continue
+        odds = get_json(ref)
+        if not odds:
+            continue
+        prov = odds.get("provider") or {}
+        pid = str(prov.get("id") or "")
+        label = PROVIDER_LABELS.get(pid) or re.sub(r"\W+", "_", (prov.get("name") or f"book_{pid}").lower())
+        # Skip pure live-reprice books for consensus when a pregame book exists
+        spread = _home_spread_from_odds(odds, home_abbr)
+        total = _total_from_odds(odds)
+        ml_home = (odds.get("homeTeamOdds") or {}).get("moneyLine")
+        ml_away = (odds.get("awayTeamOdds") or {}).get("moneyLine")
+        books.append(
+            {
+                "provider_id": pid,
+                "book": label,
+                "name": prov.get("name"),
+                "details": odds.get("details"),
+                "home_spread": spread,
+                "total": total,
+                "moneyline_home": ml_home,
+                "moneyline_away": ml_away,
+                "live": "live" in label or pid == "59",
+            }
+        )
+    return books
+
+
+def consensus(books: list[dict[str, Any]], *, include_live: bool = False) -> dict[str, Any]:
+    """Median consensus across books; wider look = better see."""
+    usable = [b for b in books if include_live or not b.get("live")]
+    if not usable:
+        usable = list(books)
+    spreads = [b["home_spread"] for b in usable if b.get("home_spread") is not None]
+    totals = [b["total"] for b in usable if b.get("total") is not None]
+    ml_h = [b["moneyline_home"] for b in usable if b.get("moneyline_home") is not None]
+    ml_a = [b["moneyline_away"] for b in usable if b.get("moneyline_away") is not None]
+    out: dict[str, Any] = {
+        "books": usable,
+        "book_count": len(usable),
+        "home_spread": float(statistics.median(spreads)) if spreads else None,
+        "total": float(statistics.median(totals)) if totals else None,
+        "moneyline_home": int(statistics.median(ml_h)) if ml_h else None,
+        "moneyline_away": int(statistics.median(ml_a)) if ml_a else None,
+        "spread_range": (min(spreads), max(spreads)) if spreads else None,
+        "total_range": (min(totals), max(totals)) if totals else None,
+    }
+    return out
+
+
+def covers_consensus_hint(home_abbr: str, away_abbr: str) -> dict[str, Any] | None:
+    """Best-effort scrape of Covers NBA matchup odds page (free HTML)."""
+    # Covers matchup slugs vary; use odds hub search page text for abbreviations.
+    url = "https://www.covers.com/sport/basketball/nba/odds"
+    html = get_text(url)
+    if not html:
+        return None
+    # Very loose: look for HOME -6.5 style near abbreviations; store raw presence only.
+    blob = re.sub(r"\s+", " ", html)
+    hit = home_abbr.upper() in blob.upper() and away_abbr.upper() in blob.upper()
+    return {"source": "covers.com", "page": url, "matchup_mentioned": hit}
+
+
+def scoreboard_events(dates: str) -> list[dict[str, Any]]:
+    data = get_json(SCOREBOARD.format(dates=dates)) or {}
+    out = []
+    for ev in data.get("events") or []:
+        comps = ev.get("competitions") or []
+        if not comps:
+            continue
+        comp = comps[0]
+        home = away = None
+        for c in comp.get("competitors") or []:
+            if c.get("homeAway") == "home":
+                home = c
+            elif c.get("homeAway") == "away":
+                away = c
+        if not home or not away:
+            continue
+        out.append(
+            {
+                "event_id": str(ev.get("id")),
+                "date": (ev.get("date") or "")[:10],
+                "name": ev.get("name"),
+                "short_name": ev.get("shortName"),
+                "completed": bool(((comp.get("status") or {}).get("type") or {}).get("completed")),
+                "home": {
+                    "id": str((home.get("team") or {}).get("id") or ""),
+                    "abbr": (home.get("team") or {}).get("abbreviation") or "",
+                    "name": (home.get("team") or {}).get("displayName") or "",
+                    "score": home.get("score"),
+                },
+                "away": {
+                    "id": str((away.get("team") or {}).get("id") or ""),
+                    "abbr": (away.get("team") or {}).get("abbreviation") or "",
+                    "name": (away.get("team") or {}).get("displayName") or "",
+                    "score": away.get("score"),
+                },
+            }
+        )
+    return out
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/research_slate.py" <<'ODIN_NBA_FILE_END'
+"""Assemble research packs + odin_nba game JSON from multi-source free feeds."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .availability import news_points
+from .research_fantasy import fetch_fantasy_board, top_prop_candidate
+from .research_injuries import (
+    fetch_event_injuries,
+    fetch_league_injuries,
+    injury_net_for,
+    news_from_summary,
+    team_id_to_abbr,
+)
+from .research_odds import consensus, covers_consensus_hint, fetch_event_books, scoreboard_events
+
+
+def _ratings_stub(name: str, abbr: str, net: float = 0.0) -> dict[str, Any]:
+    # Research layer fills net from rolling history when available; engine still needs structure.
+    return {
+        "name": name,
+        "abbr": abbr,
+        "net_rtg": net,
+        "off_rtg": 112.0 + net / 2,
+        "def_rtg": 112.0 - net / 2,
+        "pace": 100.0,
+    }
+
+
+def build_research_pack(
+    dates: str,
+    *,
+    fantasy_season: int = 2025,
+    history_nets: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Wide look for one slate date: books, injuries, fantasy, news."""
+    history_nets = history_nets or {}
+    id_map = team_id_to_abbr()
+    fantasy = fetch_fantasy_board(fantasy_season, id_to_abbr=id_map)
+    if sum(len(v) for v in fantasy.values()) < 50:
+        fantasy = fetch_fantasy_board(fantasy_season - 1, id_to_abbr=id_map)
+
+    league_inj = fetch_league_injuries()
+    events = scoreboard_events(dates)
+    packs = []
+    for ev in events:
+        home_abbr = ev["home"]["abbr"]
+        away_abbr = ev["away"]["abbr"]
+        books = fetch_event_books(ev["event_id"], home_abbr)
+        cons = consensus(books)
+        covers = covers_consensus_hint(home_abbr, away_abbr)
+        event_inj = fetch_event_injuries(ev["event_id"])
+        # Prefer event-level injuries, fall back to league board
+        inj_board = {
+            home_abbr: event_inj.get(home_abbr) or league_inj.get(home_abbr) or [],
+            away_abbr: event_inj.get(away_abbr) or league_inj.get(away_abbr) or [],
+        }
+        news = news_from_summary(ev["event_id"])
+        shared_news = news.get("shared") or []
+        home_news = shared_news
+        away_news = shared_news
+        home_fantasy = fantasy.get(home_abbr, [])
+        away_fantasy = fantasy.get(away_abbr, [])
+        prop = top_prop_candidate(home_fantasy, "points") or top_prop_candidate(away_fantasy, "points")
+
+        home_net = float(history_nets.get(home_abbr, 0.0))
+        away_net = float(history_nets.get(away_abbr, 0.0))
+        inj_net = injury_net_for(home_abbr, away_abbr, inj_board)
+        n_net = news_points(home_news) - news_points(away_news)
+
+        game = {
+            "home_team": _ratings_stub(ev["home"]["name"], home_abbr, home_net),
+            "away_team": _ratings_stub(ev["away"]["name"], away_abbr, away_net),
+            "home_rest": 1,
+            "away_rest": 1,
+            "home_travel_miles": 0,
+            "away_travel_miles": 0,
+            "vegas_spread": cons.get("home_spread"),
+            "spread_odds_home": -110,
+            "spread_odds_away": -110,
+            "vegas_total": cons.get("total"),
+            "total_over_odds": -110,
+            "total_under_odds": -110,
+            "moneyline_home": cons.get("moneyline_home"),
+            "moneyline_away": cons.get("moneyline_away"),
+            "home_injuries": inj_board.get(home_abbr, []),
+            "away_injuries": inj_board.get(away_abbr, []),
+            "home_news": home_news,
+            "away_news": away_news,
+            "research": {
+                "event_id": ev["event_id"],
+                "books": cons,
+                "covers": covers,
+                "injury_net": inj_net,
+                "news_net": n_net,
+                "fantasy_home_top": home_fantasy[:8],
+                "fantasy_away_top": away_fantasy[:8],
+                "sources": ["espn_scoreboard", "espn_odds_providers", "espn_injuries", "espn_fantasy", "covers.com"],
+            },
+        }
+        if prop and prop.get("projected_stat") is not None:
+            # Default prop line near projection so engine can price; real book line replaces when known.
+            proj = float(prop["projected_stat"])
+            game["sample_player_prop"] = {
+                "player_name": prop["player_name"],
+                "stat": prop["stat"],
+                "line": round(proj * 2) / 2 - 0.5,
+                "projected_stat": proj,
+                "over_odds": -115,
+                "under_odds": -105,
+                "source": prop.get("source"),
+            }
+        packs.append({"event": ev, "game": game})
+
+    return {
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "dates": dates,
+        "event_count": len(packs),
+        "events": packs,
+    }
+
+
+def write_research_outputs(pack: dict[str, Any], data_root: Path) -> dict[str, str]:
+    """Write research JSON + one game JSON per event into LIVE data tree."""
+    data_root = Path(data_root)
+    research_dir = data_root / "research"
+    games_dir = data_root / "games"
+    research_dir.mkdir(parents=True, exist_ok=True)
+    games_dir.mkdir(parents=True, exist_ok=True)
+    stamp = pack["dates"]
+    research_path = research_dir / f"slate-{stamp}.json"
+    research_path.write_text(json.dumps(pack, indent=2), encoding="utf-8")
+    written = {"research": str(research_path)}
+    for item in pack.get("events") or []:
+        ev = item["event"]
+        game = item["game"]
+        if game.get("vegas_spread") is None:
+            continue
+        fname = f"{stamp}_{ev['away']['abbr']}_at_{ev['home']['abbr']}.json".replace(" ", "")
+        path = games_dir / fname
+        # Strip bulky research from the engine game file but keep injuries/news/prop
+        engine_game = {k: v for k, v in game.items() if k != "research"}
+        engine_game["research_ref"] = str(research_path)
+        path.write_text(json.dumps(engine_game, indent=2), encoding="utf-8")
+        written[fname] = str(path)
+    latest = research_dir / "latest.json"
+    latest.write_text(json.dumps(pack, indent=2), encoding="utf-8")
+    written["latest"] = str(latest)
+    return written
 ODIN_NBA_FILE_END
 cat > "$STAGE/samples/celtics_vs_warriors.json" <<'ODIN_NBA_FILE_END'
 {
