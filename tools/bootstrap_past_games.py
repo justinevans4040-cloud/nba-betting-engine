@@ -28,6 +28,12 @@ ODDS_INDEX = (
     "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/"
     "{eid}/competitions/{eid}/odds"
 )
+ODDS_PROVIDER = (
+    "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/"
+    "{eid}/competitions/{eid}/odds/{pid}"
+)
+# Try these provider ids first (one request each) before walking the full index.
+FAST_PROVIDER_IDS = ("58", "100", "37", "36", "31", "41")
 COLUMNS = [
     "date",
     "home_net",
@@ -190,8 +196,20 @@ def collect_games(seasons: range, sleep_s: float) -> list[dict]:
     return sorted(by_id.values(), key=lambda g: (g["date"], g["id"]))
 
 
-def _consensus_home_spread(event_id: str, home_abbr: str) -> float | None:
-    """Median home spread across every free ESPN sportsbook provider for the event."""
+def _consensus_home_spread(event_id: str, home_abbr: str, *, fast: bool = True) -> float | None:
+    """Home closing spread from free ESPN odds.
+
+    Fast path: one request to ESPN BET (provider 58). Full path: median across providers.
+    """
+    if fast:
+        for pid in FAST_PROVIDER_IDS:
+            odds = get_json(ODDS_PROVIDER.format(eid=event_id, pid=pid))
+            if not odds:
+                continue
+            spread = home_closing_spread_for(odds, home_abbr)
+            if spread is not None:
+                return spread
+        return None
     index = get_json(ODDS_INDEX.format(eid=event_id)) or {}
     if int(index.get("count") or 0) <= 0:
         return None
@@ -203,7 +221,6 @@ def _consensus_home_spread(event_id: str, home_abbr: str) -> float | None:
         odds = get_json(ref)
         if not odds:
             continue
-        # Prefer pregame books; still collect live if that is all we have.
         name = str(((odds.get("provider") or {}).get("name") or "")).lower()
         spread = home_closing_spread_for(odds, home_abbr)
         if spread is None:
@@ -220,24 +237,46 @@ def _consensus_home_spread(event_id: str, home_abbr: str) -> float | None:
     return float((spreads[mid - 1] + spreads[mid]) / 2.0)
 
 
-def attach_odds(games: list[dict], sleep_s: float, checkpoint: Path | None = None) -> list[dict]:
-    out = []
-    for i, g in enumerate(games, 1):
-        spread = _consensus_home_spread(g["id"], g["home_abbr"])
+def attach_odds(
+    games: list[dict],
+    sleep_s: float,
+    checkpoint: Path | None = None,
+    *,
+    fast: bool = True,
+    workers: int = 8,
+) -> list[dict]:
+    """Attach closing spreads. Parallel workers for speed; checkpoint partial CSV."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    out: list[dict] = []
+    total = len(games)
+
+    def one(g: dict) -> dict | None:
+        spread = _consensus_home_spread(g["id"], g["home_abbr"], fast=fast)
         if spread is None:
-            if i % 200 == 0:
-                print(f"odds progress {i}/{len(games)} kept={len(out)}", flush=True)
-            time.sleep(sleep_s)
-            continue
+            return None
         row = dict(g)
         row["closing_spread"] = spread
-        out.append(row)
-        if i % 100 == 0:
-            print(f"odds progress {i}/{len(games)} kept={len(out)}", flush=True)
-            if checkpoint is not None and out:
-                write_csv(to_history_rows(out), checkpoint)
-                print(f"checkpoint wrote {len(out)} games -> {checkpoint}", flush=True)
-        time.sleep(sleep_s)
+        return row
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = {pool.submit(one, g): g for g in games}
+        for fut in as_completed(futures):
+            done += 1
+            row = fut.result()
+            if row is not None:
+                out.append(row)
+            if done % 200 == 0 or done == total:
+                print(f"odds progress {done}/{total} kept={len(out)}", flush=True)
+                if checkpoint is not None and out:
+                    # keep chronological order in checkpoints
+                    ordered = sorted(out, key=lambda r: (r["date"], r["id"]))
+                    write_csv(to_history_rows(ordered), checkpoint)
+                    print(f"checkpoint wrote {len(ordered)} games -> {checkpoint}", flush=True)
+            if sleep_s:
+                time.sleep(sleep_s)
+    out.sort(key=lambda r: (r["date"], r["id"]))
     return out
 
 
@@ -289,14 +328,31 @@ def main() -> int:
     # Default window is the era that actually returns closing lines.
     p.add_argument("--start-season", type=int, default=2018)
     p.add_argument("--end-season", type=int, default=2025)
-    p.add_argument("--sleep", type=float, default=0.03)
-    p.add_argument("--skip-odds-sleep", type=float, default=0.03)
+    p.add_argument("--sleep", type=float, default=0.02)
+    p.add_argument("--skip-odds-sleep", type=float, default=0.0)
+    p.add_argument("--workers", type=int, default=12)
+    p.add_argument("--full-books", action="store_true", help="Median across all ESPN books (slower)")
     args = p.parse_args()
 
-    games = collect_games(range(args.start_season, args.end_season + 1), args.sleep)
+    cache = args.out.parent / f"schedule-cache-{args.start_season}-{args.end_season}.json"
+    if cache.is_file():
+        import json as _json
+        games = _json.loads(cache.read_text(encoding="utf-8"))
+        print(f"loaded schedule cache {cache} games={len(games)}", flush=True)
+    else:
+        games = collect_games(range(args.start_season, args.end_season + 1), args.sleep)
+        import json as _json
+        cache.write_text(_json.dumps(games), encoding="utf-8")
+        print(f"wrote schedule cache {cache}", flush=True)
     print(f"collected_unique={len(games)} seasons={args.start_season}..{args.end_season}", flush=True)
     checkpoint = args.out.with_suffix(".partial.csv")
-    with_odds = attach_odds(games, args.skip_odds_sleep, checkpoint=checkpoint)
+    with_odds = attach_odds(
+        games,
+        args.skip_odds_sleep,
+        checkpoint=checkpoint,
+        fast=not args.full_books,
+        workers=args.workers,
+    )
     print(f"with_closing_odds={len(with_odds)}", flush=True)
     if len(with_odds) < 300:
         print(
