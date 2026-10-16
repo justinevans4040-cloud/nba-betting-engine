@@ -18,6 +18,8 @@ BUNDLED = [
     ROOT / "tests" / "__init__.py",
     ROOT / "tests" / "test_math.py",
     ROOT / "tests" / "test_engine.py",
+    ROOT / "tests" / "test_research_odds.py",
+    ROOT / "tests" / "test_validate_and_security.py",
     ROOT / "README.md",
     ROOT / "requirements.txt",
 ]

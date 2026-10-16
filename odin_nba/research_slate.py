@@ -72,6 +72,10 @@ def build_research_pack(
         inj_net = injury_net_for(home_abbr, away_abbr, inj_board)
         n_net = news_points(home_news) - news_points(away_news)
 
+        if cons.get("home_spread") is None:
+            # Cannot price without a spread; keep research-only record.
+            packs.append({"event": ev, "game": None, "skip_reason": "no_consensus_spread"})
+            continue
         game = {
             "home_team": _ratings_stub(ev["home"]["name"], home_abbr, home_net),
             "away_team": _ratings_stub(ev["away"]["name"], away_abbr, away_net),
@@ -79,14 +83,9 @@ def build_research_pack(
             "away_rest": 1,
             "home_travel_miles": 0,
             "away_travel_miles": 0,
-            "vegas_spread": cons.get("home_spread"),
+            "vegas_spread": float(cons["home_spread"]),
             "spread_odds_home": -110,
             "spread_odds_away": -110,
-            "vegas_total": cons.get("total"),
-            "total_over_odds": -110,
-            "total_under_odds": -110,
-            "moneyline_home": cons.get("moneyline_home"),
-            "moneyline_away": cons.get("moneyline_away"),
             "home_injuries": inj_board.get(home_abbr, []),
             "away_injuries": inj_board.get(away_abbr, []),
             "home_news": home_news,
@@ -102,6 +101,13 @@ def build_research_pack(
                 "sources": ["espn_scoreboard", "espn_odds_providers", "espn_injuries", "espn_fantasy", "covers.com"],
             },
         }
+        if cons.get("total") is not None:
+            game["vegas_total"] = float(cons["total"])
+            game["total_over_odds"] = -110
+            game["total_under_odds"] = -110
+        if cons.get("moneyline_home") is not None and cons.get("moneyline_away") is not None:
+            game["moneyline_home"] = int(cons["moneyline_home"])
+            game["moneyline_away"] = int(cons["moneyline_away"])
         if prop and prop.get("projected_stat") is not None:
             # Default prop line near projection so engine can price; real book line replaces when known.
             proj = float(prop["projected_stat"])
@@ -137,8 +143,8 @@ def write_research_outputs(pack: dict[str, Any], data_root: Path) -> dict[str, s
     written = {"research": str(research_path)}
     for item in pack.get("events") or []:
         ev = item["event"]
-        game = item["game"]
-        if game.get("vegas_spread") is None:
+        game = item.get("game")
+        if not game or game.get("vegas_spread") is None:
             continue
         fname = f"{stamp}_{ev['away']['abbr']}_at_{ev['home']['abbr']}.json".replace(" ", "")
         path = games_dir / fname

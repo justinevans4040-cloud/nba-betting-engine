@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -12,6 +13,7 @@ from .history import margin_sd_vs_line
 from .neural import CoverNetwork
 from .odds import expected_value, kelly_stake, remove_vig
 from .ratings import RatingConfig, project_game
+from .validate import validate_game
 
 DEFAULT_PROP_VARIANCE_RATIO = {"points": 1.8, "rebounds": 1.4, "assists": 1.5, "threes": 1.3}
 
@@ -65,6 +67,10 @@ class LineForgeNBA:
         return {"pick": best["side"], "ev_pct": evs, "stake": stake, "_ev": best["ev"]}
 
     def analyze(self, game: dict, bankroll: float = 10_000.0) -> dict:
+        game = validate_game(dict(game))
+        bankroll = float(bankroll)
+        if bankroll <= 0 or not math.isfinite(bankroll):
+            raise ValueError(f"bankroll must be a positive finite number, got {bankroll}")
         cfg = self.config
         home, away = game["home_team"], game["away_team"]
         warnings: list[str] = []

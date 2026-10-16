@@ -4,7 +4,7 @@
 # systemd timers, Tailscale Funnel, or any port.
 set -euo pipefail
 
-BUILD_ID="b16a02094ae0"
+BUILD_ID="893445613932"
 ROOT="$HOME/.local/share/odin-lineforge-nba"
 APP="$ROOT/app"
 DATA="$ROOT/data"
@@ -291,6 +291,7 @@ cat > "$STAGE/odin_nba/engine.py" <<'ODIN_NBA_FILE_END'
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -301,6 +302,7 @@ from .history import margin_sd_vs_line
 from .neural import CoverNetwork
 from .odds import expected_value, kelly_stake, remove_vig
 from .ratings import RatingConfig, project_game
+from .validate import validate_game
 
 DEFAULT_PROP_VARIANCE_RATIO = {"points": 1.8, "rebounds": 1.4, "assists": 1.5, "threes": 1.3}
 
@@ -354,6 +356,10 @@ class LineForgeNBA:
         return {"pick": best["side"], "ev_pct": evs, "stake": stake, "_ev": best["ev"]}
 
     def analyze(self, game: dict, bankroll: float = 10_000.0) -> dict:
+        game = validate_game(dict(game))
+        bankroll = float(bankroll)
+        if bankroll <= 0 or not math.isfinite(bankroll):
+            raise ValueError(f"bankroll must be a positive finite number, got {bankroll}")
         cfg = self.config
         home, away = game["home_team"], game["away_team"]
         warnings: list[str] = []
@@ -990,17 +996,58 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = {"User-Agent": "Mozilla/5.0 ODIN-LineForge-NBA-research"}
 
+# Only these hosts may be fetched. Blocks file://, SSRF to LAN, and poisoned $ref URLs.
+ALLOWED_HOSTS = frozenset(
+    {
+        "site.api.espn.com",
+        "sports.core.api.espn.com",
+        "lm-api-reads.fantasy.espn.com",
+        "fantasy.espn.com",
+        "www.covers.com",
+        "covers.com",
+    }
+)
+
+
+def assert_safe_url(url: str) -> str:
+    """Raise ValueError unless url is https to an allowlisted host."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("empty url")
+    # ESPN $ref sometimes returns http:// — upgrade and still require host allowlist.
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"blocked scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ValueError(f"blocked host: {host!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("blocked url credentials")
+    # Force https for allowlisted hosts
+    safe = urllib.parse.urlunparse(("https", parsed.netloc, parsed.path, "", parsed.query, ""))
+    return safe
+
 
 def get_json(url: str, retries: int = 3, timeout: float = 45.0) -> dict | list | None:
+    try:
+        url = assert_safe_url(url)
+    except ValueError as exc:
+        print(f"research_http blocked: {exc}", flush=True)
+        return None
     last: Exception | None = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                # Reject redirects that escape allowlist
+                final = assert_safe_url(resp.geturl())
+                if final != url and urllib.parse.urlparse(final).hostname not in ALLOWED_HOSTS:
+                    raise ValueError(f"redirect escaped allowlist: {final}")
                 return json.load(resp)
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 400):
@@ -1016,11 +1063,17 @@ def get_json(url: str, retries: int = 3, timeout: float = 45.0) -> dict | list |
 
 
 def get_text(url: str, retries: int = 2, timeout: float = 45.0) -> str | None:
+    try:
+        url = assert_safe_url(url)
+    except ValueError as exc:
+        print(f"research_http blocked: {exc}", flush=True)
+        return None
     last: Exception | None = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                assert_safe_url(resp.geturl())
                 return resp.read().decode("utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
             last = exc
@@ -1407,6 +1460,10 @@ def build_research_pack(
         inj_net = injury_net_for(home_abbr, away_abbr, inj_board)
         n_net = news_points(home_news) - news_points(away_news)
 
+        if cons.get("home_spread") is None:
+            # Cannot price without a spread; keep research-only record.
+            packs.append({"event": ev, "game": None, "skip_reason": "no_consensus_spread"})
+            continue
         game = {
             "home_team": _ratings_stub(ev["home"]["name"], home_abbr, home_net),
             "away_team": _ratings_stub(ev["away"]["name"], away_abbr, away_net),
@@ -1414,14 +1471,9 @@ def build_research_pack(
             "away_rest": 1,
             "home_travel_miles": 0,
             "away_travel_miles": 0,
-            "vegas_spread": cons.get("home_spread"),
+            "vegas_spread": float(cons["home_spread"]),
             "spread_odds_home": -110,
             "spread_odds_away": -110,
-            "vegas_total": cons.get("total"),
-            "total_over_odds": -110,
-            "total_under_odds": -110,
-            "moneyline_home": cons.get("moneyline_home"),
-            "moneyline_away": cons.get("moneyline_away"),
             "home_injuries": inj_board.get(home_abbr, []),
             "away_injuries": inj_board.get(away_abbr, []),
             "home_news": home_news,
@@ -1437,6 +1489,13 @@ def build_research_pack(
                 "sources": ["espn_scoreboard", "espn_odds_providers", "espn_injuries", "espn_fantasy", "covers.com"],
             },
         }
+        if cons.get("total") is not None:
+            game["vegas_total"] = float(cons["total"])
+            game["total_over_odds"] = -110
+            game["total_under_odds"] = -110
+        if cons.get("moneyline_home") is not None and cons.get("moneyline_away") is not None:
+            game["moneyline_home"] = int(cons["moneyline_home"])
+            game["moneyline_away"] = int(cons["moneyline_away"])
         if prop and prop.get("projected_stat") is not None:
             # Default prop line near projection so engine can price; real book line replaces when known.
             proj = float(prop["projected_stat"])
@@ -1472,8 +1531,8 @@ def write_research_outputs(pack: dict[str, Any], data_root: Path) -> dict[str, s
     written = {"research": str(research_path)}
     for item in pack.get("events") or []:
         ev = item["event"]
-        game = item["game"]
-        if game.get("vegas_spread") is None:
+        game = item.get("game")
+        if not game or game.get("vegas_spread") is None:
             continue
         fname = f"{stamp}_{ev['away']['abbr']}_at_{ev['home']['abbr']}.json".replace(" ", "")
         path = games_dir / fname
@@ -1486,6 +1545,81 @@ def write_research_outputs(pack: dict[str, Any], data_root: Path) -> dict[str, s
     latest.write_text(json.dumps(pack, indent=2), encoding="utf-8")
     written["latest"] = str(latest)
     return written
+ODIN_NBA_FILE_END
+cat > "$STAGE/odin_nba/validate.py" <<'ODIN_NBA_FILE_END'
+"""Hard validation for game JSON before pricing — no silent NaNs or broken odds."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from .odds import _check_american
+
+
+def _finite(name: str, value: Any) -> float:
+    try:
+        x = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number, got {value!r}") from exc
+    if not math.isfinite(x):
+        raise ValueError(f"{name} must be finite, got {x}")
+    return x
+
+
+def _team(name: str, team: dict) -> None:
+    if not isinstance(team, dict):
+        raise ValueError(f"{name} must be an object")
+    for key in ("name", "net_rtg", "off_rtg", "def_rtg", "pace"):
+        if key not in team:
+            raise ValueError(f"{name} missing {key}")
+    for key in ("net_rtg", "off_rtg", "def_rtg", "pace"):
+        _finite(f"{name}.{key}", team[key])
+    if not str(team.get("name") or "").strip():
+        raise ValueError(f"{name}.name is empty")
+
+
+def validate_game(game: dict) -> dict:
+    """Return the same game after checking required fields and odds sanity."""
+    if not isinstance(game, dict):
+        raise ValueError("game must be a JSON object")
+    _team("home_team", game.get("home_team"))
+    _team("away_team", game.get("away_team"))
+    for key in ("home_rest", "away_rest", "vegas_spread"):
+        if key not in game or game[key] is None:
+            raise ValueError(f"missing required field {key}")
+        _finite(key, game[key])
+
+    for key in ("spread_odds_home", "spread_odds_away"):
+        if key in game and game[key] is not None:
+            _check_american(_finite(key, game[key]))
+
+    if game.get("vegas_total") is not None:
+        _finite("vegas_total", game["vegas_total"])
+        for key in ("total_over_odds", "total_under_odds"):
+            if game.get(key) is not None:
+                _check_american(_finite(key, game[key]))
+
+    # Drop null moneylines so analyze does not treat key-presence as valid odds.
+    if game.get("moneyline_home") is None or game.get("moneyline_away") is None:
+        game.pop("moneyline_home", None)
+        game.pop("moneyline_away", None)
+    else:
+        _check_american(_finite("moneyline_home", game["moneyline_home"]))
+        _check_american(_finite("moneyline_away", game["moneyline_away"]))
+
+    prop = game.get("sample_player_prop")
+    if prop is not None:
+        if not isinstance(prop, dict):
+            raise ValueError("sample_player_prop must be an object")
+        for key in ("line", "projected_stat"):
+            if prop.get(key) is None:
+                raise ValueError(f"sample_player_prop.{key} required")
+            _finite(f"sample_player_prop.{key}", prop[key])
+        for key in ("over_odds", "under_odds"):
+            if prop.get(key) is not None:
+                _check_american(_finite(f"sample_player_prop.{key}", prop[key]))
+    return game
 ODIN_NBA_FILE_END
 cat > "$STAGE/samples/celtics_vs_warriors.json" <<'ODIN_NBA_FILE_END'
 {
@@ -1826,6 +1960,103 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("total", r)
         self.assertNotIn("moneyline", r)
         self.assertNotIn("player_prop", r)
+
+
+if __name__ == "__main__":
+    unittest.main()
+ODIN_NBA_FILE_END
+cat > "$STAGE/tests/test_research_odds.py" <<'ODIN_NBA_FILE_END'
+"""Offline tests for multi-book consensus helpers."""
+
+from __future__ import annotations
+
+import unittest
+
+from odin_nba.research_odds import consensus
+
+
+class ConsensusTests(unittest.TestCase):
+    def test_median_ignores_live_when_pregame_exists(self):
+        books = [
+            {"book": "espn_bet", "home_spread": -6.5, "total": 224.5, "moneyline_home": -250, "moneyline_away": 200, "live": False},
+            {"book": "draftkings", "home_spread": -7.0, "total": 225.0, "moneyline_home": -260, "moneyline_away": 210, "live": False},
+            {"book": "espn_bet_live", "home_spread": -18.5, "total": 240.0, "moneyline_home": -800, "moneyline_away": 500, "live": True},
+        ]
+        c = consensus(books)
+        self.assertEqual(c["book_count"], 2)
+        self.assertEqual(c["home_spread"], -6.75)
+        self.assertEqual(c["total"], 224.75)
+
+
+if __name__ == "__main__":
+    unittest.main()
+ODIN_NBA_FILE_END
+cat > "$STAGE/tests/test_validate_and_security.py" <<'ODIN_NBA_FILE_END'
+"""Validation + URL allowlist hardening tests."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from odin_nba.engine import LineForgeNBA
+from odin_nba.research_http import assert_safe_url, get_json
+from odin_nba.validate import validate_game
+
+SAMPLE = Path(__file__).resolve().parent.parent / "samples" / "celtics_vs_warriors.json"
+
+
+class ValidateGameTests(unittest.TestCase):
+    def test_sample_game_valid(self):
+        game = json.loads(SAMPLE.read_text(encoding="utf-8"))
+        validate_game(game)
+
+    def test_rejects_null_spread(self):
+        game = json.loads(SAMPLE.read_text(encoding="utf-8"))
+        game["vegas_spread"] = None
+        with self.assertRaises(ValueError):
+            validate_game(game)
+
+    def test_strips_null_moneylines(self):
+        game = json.loads(SAMPLE.read_text(encoding="utf-8"))
+        game["moneyline_home"] = None
+        game["moneyline_away"] = 150
+        cleaned = validate_game(game)
+        self.assertNotIn("moneyline_home", cleaned)
+        self.assertNotIn("moneyline_away", cleaned)
+
+    def test_rejects_bad_american_odds(self):
+        game = json.loads(SAMPLE.read_text(encoding="utf-8"))
+        game["spread_odds_home"] = -50
+        with self.assertRaises(ValueError):
+            validate_game(game)
+
+    def test_engine_rejects_nan_bankroll(self):
+        game = json.loads(SAMPLE.read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError):
+            LineForgeNBA().analyze(game, bankroll=float("nan"))
+
+
+class UrlAllowlistTests(unittest.TestCase):
+    def test_allows_espn_https(self):
+        u = assert_safe_url("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard")
+        self.assertTrue(u.startswith("https://site.api.espn.com/"))
+
+    def test_upgrades_http_espn_ref(self):
+        u = assert_safe_url(
+            "http://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/1/competitions/1/odds/58"
+        )
+        self.assertTrue(u.startswith("https://sports.core.api.espn.com/"))
+
+    def test_blocks_file_and_lan(self):
+        with self.assertRaises(ValueError):
+            assert_safe_url("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            assert_safe_url("http://127.0.0.1/secret")
+        with self.assertRaises(ValueError):
+            assert_safe_url("https://evil.example/x")
+        self.assertIsNone(get_json("file:///etc/passwd"))
 
 
 if __name__ == "__main__":

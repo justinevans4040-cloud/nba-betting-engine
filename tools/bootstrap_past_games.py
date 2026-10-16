@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
+import sys
 import time
-import urllib.error
-import urllib.request
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-UA = {"User-Agent": "Mozilla/5.0 ODIN-NBA-bootstrap"}
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from odin_nba.research_http import get_json  # noqa: E402  — allowlisted HTTPS only
+
 SCOREBOARD_TEAMS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 SCHEDULE = (
     "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/"
@@ -37,26 +39,6 @@ COLUMNS = [
     "closing_spread",
     "home_margin",
 ]
-
-
-def get_json(url: str, retries: int = 3) -> dict | None:
-    last = None
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers=UA)
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                return json.load(resp)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (404, 400):
-                return None
-            last = exc
-            time.sleep(0.4 * (attempt + 1))
-        except Exception as exc:  # noqa: BLE001 — keep bootstrap moving
-            last = exc
-            time.sleep(0.4 * (attempt + 1))
-    if last:
-        print(f"warn: {url} -> {last}", flush=True)
-    return None
 
 
 def team_ids() -> list[str]:
