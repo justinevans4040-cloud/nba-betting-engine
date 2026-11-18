@@ -166,6 +166,9 @@ def fetch_league_ratings(
             "rest_days": _rest_before(pts, as_of),
             "source_season": season,
             "form_games": min(len(pts), window),
+            # Completed-game dates (cache stores UTC tip-off dates) so callers
+            # can compute rest against each game's own UTC tip-off date.
+            "game_dates": [d for d, _ in (margins.get(t["abbr"]) or [])][-10:],
         }
         out[t["abbr"]] = row
     return out

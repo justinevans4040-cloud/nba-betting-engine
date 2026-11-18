@@ -83,7 +83,17 @@ def fetch_league_injuries() -> dict[str, list[dict[str, Any]]]:
 
 
 def fetch_event_injuries(event_id: str) -> dict[str, list[dict[str, Any]]]:
-    summary = get_json(SUMMARY.format(eid=event_id)) or {}
+    return fetch_event_injuries_checked(event_id)[0]
+
+
+def fetch_event_injuries_checked(event_id: str) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+    """(injuries by team, fetched_ok). fetched_ok is False only when the summary
+    request itself failed, so an empty list can be told apart from no data."""
+    raw = get_json(SUMMARY.format(eid=event_id))
+    return _event_injuries(raw or {}), isinstance(raw, dict)
+
+
+def _event_injuries(summary: dict) -> dict[str, list[dict[str, Any]]]:
     by_team: dict[str, list[dict[str, Any]]] = {}
     for block in summary.get("injuries") or []:
         team = block.get("team") or {}

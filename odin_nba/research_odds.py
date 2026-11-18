@@ -87,6 +87,8 @@ def fetch_event_books(event_id: str, home_abbr: str) -> list[dict[str, Any]]:
         total = _total_from_odds(odds)
         ml_home = (odds.get("homeTeamOdds") or {}).get("moneyLine")
         ml_away = (odds.get("awayTeamOdds") or {}).get("moneyLine")
+        sp_home_odds = (odds.get("homeTeamOdds") or {}).get("spreadOdds")
+        sp_away_odds = (odds.get("awayTeamOdds") or {}).get("spreadOdds")
         books.append(
             {
                 "provider_id": pid,
@@ -97,6 +99,10 @@ def fetch_event_books(event_id: str, home_abbr: str) -> list[dict[str, Any]]:
                 "total": total,
                 "moneyline_home": ml_home,
                 "moneyline_away": ml_away,
+                "spread_home_odds": sp_home_odds,
+                "spread_away_odds": sp_away_odds,
+                "over_odds": odds.get("overOdds"),
+                "under_odds": odds.get("underOdds"),
                 "live": "live" in label or pid == "59",
             }
         )
@@ -158,6 +164,7 @@ def scoreboard_events(dates: str) -> list[dict[str, Any]]:
             {
                 "event_id": str(ev.get("id")),
                 "date": (ev.get("date") or "")[:10],
+                "start": ev.get("date") or "",
                 "name": ev.get("name"),
                 "short_name": ev.get("shortName"),
                 "completed": bool(((comp.get("status") or {}).get("type") or {}).get("completed")),

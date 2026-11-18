@@ -159,6 +159,18 @@ def main():
     providers = defaultdict(int)
     for g, (sp, prov) in zip(new, spreads):
         g["closing_spread"] = sp; providers[prov or "none"] += 1
+    # Games cached earlier without a usable closing spread are re-fetched every
+    # run (refresh, never silently skip) and join the history once fixed.
+    bound = max(abs(float(g["home_margin"])) for g in old + new)
+    def _spread_ok(v):  # a point spread: half-point steps, no larger than any final margin seen
+        return v is not None and abs(float(v)) <= bound and abs(float(v) * 2 - round(float(v) * 2)) < 1e-9
+    retry = [g for g in old if "closing_spread" in g and not _spread_ok(g["closing_spread"])]
+    if retry:
+        with ThreadPoolExecutor(6) as ex:
+            again = list(ex.map(closing_spread, [g["id"] for g in retry]))
+        for g, (sp, prov) in zip(retry, again):
+            g["closing_spread"] = sp; providers[f"retry:{prov or 'none'}"] += 1
+    fixed_ids = {g["id"] for g in retry if _spread_ok(g["closing_spread"])}
     merged = old + new
     import os
     os.makedirs(a.out_dir, exist_ok=True)
@@ -168,8 +180,8 @@ def main():
             f.write(text)
         os.replace(tmp, path)
     atomic(f"{a.out_dir}/{a.cache_name}", json.dumps(merged))
-    new_ids = {g["id"] for g in new}
-    rows = [r for r in build_rows(merged, new_ids) if r["closing_spread"] is not None]
+    new_ids = {g["id"] for g in new} | fixed_ids
+    rows = [r for r in build_rows(merged, new_ids) if _spread_ok(r["closing_spread"])]
     with open(a.history) as f:
         base = f.read().rstrip("\n") + "\n"
     import io
@@ -186,6 +198,12 @@ def main():
                "missing_spread": sum(1 for g in new if g["closing_spread"] is None),
                "spread_providers": dict(providers), "first": min((g["date"] for g in new), default=None),
                "last": max((g["date"] for g in new), default=None), "cache_total": len(merged)}
+    summary["spread_retry"] = {"retried": len(retry), "fixed": len(fixed_ids)}
+    still = [g["id"] for g in merged if "closing_spread" in g and not _spread_ok(g["closing_spread"])]
+    summary["games_without_valid_spread"] = len(still)
+    if still:
+        print(f"ODIN_NBA_DATA_HEALTH_ALERT {len(still)} completed games still have no valid closing spread "
+              "(re-fetched again next run)", file=sys.stderr)
     summary["generated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     atomic(f"{a.out_dir}/history-update-summary.json", json.dumps(summary, indent=2))
     print(json.dumps(summary))

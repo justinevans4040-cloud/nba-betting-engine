@@ -132,7 +132,7 @@ class EngineTests(unittest.TestCase):
         r = self.engine.analyze(SAMPLE, bankroll=10_000)
         for market in ("spread", "total", "moneyline", "player_prop"):
             self.assertIn(market, r)
-            self.assertLessEqual(r[market]["stake"], 300.0)
+            self.assertLessEqual(r[market]["stake"], self.engine.config.max_bankroll_pct * 10_000)
         self.assertLess(max(r["spread"]["ev_pct"].values()), 25.0)
 
     def test_huge_home_spread_picks_away(self):

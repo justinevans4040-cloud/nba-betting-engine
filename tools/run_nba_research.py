@@ -21,13 +21,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from odin_nba.engine import LineForgeNBA  # noqa: E402
+from odin_nba.engine import EngineConfig, LineForgeNBA  # noqa: E402
+from odin_nba.gates import load_gates  # noqa: E402
 from odin_nba.history import load_history_csv  # noqa: E402
 from odin_nba.research_ratings import fetch_league_ratings  # noqa: E402
 from odin_nba.research_slate import build_research_pack, write_research_outputs  # noqa: E402
 
 DEFAULT_DATA = Path.home() / ".local/share/odin-lineforge-nba/data"
 DEFAULT_HISTORY = DEFAULT_DATA / "past_games.csv"
+BANKROLL_CONFIG = Path.home() / ".config/odin-lineforge-nba/bankroll_config.json"
+
+
+def _bankroll_config() -> dict:
+    try:
+        return json.loads(BANKROLL_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def _price_slate(
@@ -35,8 +44,16 @@ def _price_slate(
     *,
     history_path: Path | None,
     bankroll: float,
+    gates_path: Path | None = None,
 ) -> dict:
-    engine = LineForgeNBA()
+    bcfg = _bankroll_config()
+    gates = load_gates(gates_path)
+    cfg = EngineConfig(gates=gates)
+    if "kelly_fraction" in bcfg:
+        cfg.kelly_fraction = float(bcfg["kelly_fraction"])
+    if "max_bet_percent" in bcfg:
+        cfg.max_bankroll_pct = float(bcfg["max_bet_percent"])
+    engine = LineForgeNBA(cfg)
     neural = {"enabled": False, "reason": "no history"}
     if history_path and history_path.is_file():
         engine.calibrate(load_history_csv(history_path))
@@ -68,12 +85,25 @@ def _price_slate(
             continue
         try:
             report = engine.analyze(game, bankroll=bankroll)
+            fresh = game.get("freshness") or {}
+            if not fresh.get("verified"):
+                # Inputs were refreshed and are still incomplete: show the
+                # numbers, stake nothing, and say why.
+                for m in ("spread", "total", "moneyline"):
+                    sec = report.get(m)
+                    if sec and sec.get("pick") not in (None, "PASS"):
+                        sec.update(stake=0.0, actionable=False, status="NOT_ACTIONABLE",
+                                   gate_reason="inputs incomplete after refresh")
             ok += 1
             priced.append(
                 {
                     "event_id": ev.get("event_id"),
                     "matchup": report.get("matchup") or ev.get("name"),
                     "ok": True,
+                    "commence_time": game.get("commence_time"),
+                    "books": (game.get("market") or {}).get("book_count"),
+                    "verified": bool((game.get("freshness") or {}).get("verified")),
+                    "freshness": game.get("freshness"),
                     "spread_pick": report["spread"]["pick"],
                     "spread_cover_pct": report["spread"]["home_cover_pct"]["final"],
                     "spread_network_pct": report["spread"]["home_cover_pct"].get("network"),
@@ -98,6 +128,13 @@ def _price_slate(
         "as_of": datetime.now(timezone.utc).isoformat(),
         "dates": pack.get("dates"),
         "neural": neural,
+        "bankroll": bankroll,
+        "kelly_fraction": cfg.kelly_fraction,
+        "max_bankroll_pct": cfg.max_bankroll_pct,
+        "gates": {m: {"actionable": v.get("actionable"), "reason": v.get("reason")}
+                  for m, v in (gates.get("markets") or {}).items()},
+        "gates_generated_at": gates.get("generated_at"),
+        "data_health_alerts": pack.get("data_health_alerts") or [],
         "priced_ok": ok,
         "priced_fail": fail,
         "games": priced,
@@ -114,7 +151,8 @@ def main() -> int:
     p.add_argument("--fantasy-season", type=int, default=_season)
     p.add_argument("--ratings-season", type=int, default=_season)
     p.add_argument("--history", type=Path, default=DEFAULT_HISTORY)
-    p.add_argument("--bankroll", type=float, default=10_000.0)
+    p.add_argument("--bankroll", type=float, default=float(_bankroll_config().get("current_bankroll", 1000.0)))
+    p.add_argument("--gates", type=Path, default=None)
     p.add_argument("--skip-price", action="store_true")
     args = p.parse_args()
     dates = args.dates
@@ -146,7 +184,8 @@ def main() -> int:
         print(f"  {key}: {path}", flush=True)
 
     if not args.skip_price:
-        picks = _price_slate(pack, history_path=args.history, bankroll=args.bankroll)
+        gates_path = args.gates or args.data_root / "calibration" / "nba_market_gates.json"
+        picks = _price_slate(pack, history_path=args.history, bankroll=args.bankroll, gates_path=gates_path)
         picks_dir = args.data_root / "picks"
         picks_dir.mkdir(parents=True, exist_ok=True)
         latest = picks_dir / "latest.json"

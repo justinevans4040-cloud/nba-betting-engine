@@ -92,7 +92,9 @@ class CoverNetwork:
 
         p_hold = self._forward(self._scale(X_hold))[1].ravel()
         hold_loss = _log_loss(p_hold, y_hold)
-        base_loss = _log_loss(np.full_like(y_hold, y_train.mean()), y_hold)
+        # The market's de-vigged spread price is a coin flip, so the baseline the
+        # network must beat is p=0.5 (log loss ln 2), not the training cover rate.
+        base_loss = _log_loss(np.full_like(y_hold, 0.5), y_hold)
         accuracy = float(np.mean((p_hold > 0.5) == y_hold))
         self.enabled = hold_loss < base_loss - self.min_improvement
         reason = (

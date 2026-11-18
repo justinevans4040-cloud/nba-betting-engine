@@ -9,6 +9,7 @@ import numpy as np
 
 from . import distributions as dist
 from .availability import injury_points, news_points
+from .gates import market_gate
 from .history import margin_sd_vs_line
 from .neural import CoverNetwork
 from .odds import expected_value, kelly_stake, remove_vig
@@ -29,14 +30,27 @@ class EngineConfig:
     network_weight: float = 0.5
     min_ev: float = 0.02
     kelly_fraction: float = 0.25
-    max_bankroll_pct: float = 0.03
+    max_bankroll_pct: float = 0.05
     big_edge_warning: float = 0.08
     prop_variance_ratio: dict = field(default_factory=lambda: dict(DEFAULT_PROP_VARIANCE_RATIO))
     ratings: RatingConfig = field(default_factory=RatingConfig)
+    # Calibration gates (odin_nba.gates). None = legacy behaviour (tests);
+    # a dict = per-market weights + actionable flags from walk-forward evidence.
+    gates: dict | None = None
 
 
 def _blend(model_p: float, market_p: float, market_weight: float) -> float:
     return market_weight * market_p + (1.0 - market_weight) * model_p
+
+
+def _market_fair(game: dict, market: str, odds_a: float, odds_b: float) -> tuple[float, float, str]:
+    """Multi-book consensus no-vig probability when present, else this pair's."""
+    cons = ((game.get("market") or {}).get(market)) or {}
+    fa = cons.get("fair_a")
+    p, _, vig = remove_vig(odds_a, odds_b)
+    if fa is not None and 0.0 < float(fa) < 1.0:
+        return float(fa), vig, f"consensus_{cons.get('books_at_line', '?')}_books"
+    return p, vig, "single_quote"
 
 
 class LineForgeNBA:
@@ -50,7 +64,24 @@ class LineForgeNBA:
         self.network = CoverNetwork()
         self.network.train(history)
 
-    def _pick(self, sides: list[tuple[str, float, float, float]], bankroll: float) -> dict:
+    def _weights(self, market: str, has_network: bool) -> tuple[float, float, float]:
+        """(model, network, market) weights for a market."""
+        cfg = self.config
+        if cfg.gates is not None:
+            w = market_gate(cfg.gates, market).get("weights")
+            if w:
+                wm, wn, wk = float(w.get("model", 0)), float(w.get("network", 0)), float(w.get("market", 1))
+                if not has_network:
+                    wk += wn
+                    wn = 0.0
+                tot = wm + wn + wk
+                return wm / tot, wn / tot, wk / tot
+        if market == "spread" and has_network:
+            m = (1 - cfg.market_weight)
+            return m * (1 - cfg.network_weight), m * cfg.network_weight, cfg.market_weight
+        return 1 - cfg.market_weight, 0.0, cfg.market_weight
+
+    def _pick(self, sides: list[tuple[str, float, float, float]], bankroll: float, market: str = "spread") -> dict:
         """sides: (name, p_win, p_push, american_odds). Returns the best side or PASS."""
         cfg = self.config
         graded = [
@@ -64,7 +95,17 @@ class LineForgeNBA:
             return {"pick": "PASS", "ev_pct": evs, "stake": 0.0}
         stake = kelly_stake(best["win_prob"], best["odds"], bankroll, cfg.kelly_fraction,
                             cfg.max_bankroll_pct, best["push_prob"])
-        return {"pick": best["side"], "ev_pct": evs, "stake": stake, "_ev": best["ev"]}
+        out = {"pick": best["side"], "ev_pct": evs, "stake": stake, "_ev": best["ev"]}
+        if cfg.gates is not None:
+            gate = market_gate(cfg.gates, market)
+            out["actionable"] = gate["actionable"]
+            if not gate["actionable"]:
+                out["stake"] = 0.0
+                out["status"] = "NOT_ACTIONABLE"
+                out["gate_reason"] = gate["reason"]
+            else:
+                out["status"] = "ACTIONABLE"
+        return out
 
     def analyze(self, game: dict, bankroll: float = 10_000.0) -> dict:
         game = validate_game(dict(game))
@@ -97,14 +138,14 @@ class LineForgeNBA:
                                  float(game["home_rest"]), float(game["away_rest"]),
                                  injury_net, news_net, spread])
             network_home = float(self.network.predict(features)[0])
-            model_home = (1 - cfg.network_weight) * model_home + cfg.network_weight * network_home
 
-        market_home, _, spread_vig = remove_vig(odds_home, odds_away)
-        final_home = _blend(model_home, market_home, cfg.market_weight)
+        market_home, spread_vig, spread_fair_src = _market_fair(game, "spread", odds_home, odds_away)
+        wm, wn, wk = self._weights("spread", network_home is not None)
+        final_home = wm * model_home + wn * (network_home if network_home is not None else 0.0) + wk * market_home
         spread_pick = self._pick([
             ("HOME", final_home * no_push, stat["push"], odds_home),
             ("AWAY", (1 - final_home) * no_push, stat["push"], odds_away),
-        ], bankroll)
+        ], bankroll, "spread")
 
         result = {
             "matchup": f"{away['name']} @ {home['name']}",
@@ -127,6 +168,8 @@ class LineForgeNBA:
                     "market_no_vig": round(market_home * 100, 2),
                     "final": round(final_home * 100, 2),
                 },
+                "market_source": spread_fair_src,
+                "weights": {"model": round(wm, 3), "network": round(wn, 3), "market": round(wk, 3)},
                 "push_pct": round(stat["push"] * 100, 2),
                 "book_margin_pct": round(spread_vig * 100, 2),
                 **spread_pick,
@@ -139,32 +182,39 @@ class LineForgeNBA:
             o_odds, u_odds = game.get("total_over_odds", -110), game.get("total_under_odds", -110)
             tp = dist.total_probs(total, line, cfg.total_sd)
             t_no_push = 1.0 - tp["push"]
-            market_over, _, _ = remove_vig(o_odds, u_odds)
-            final_over = _blend(tp["over"] / t_no_push, market_over, cfg.market_weight)
+            market_over, _, total_src = _market_fair(game, "total", o_odds, u_odds)
+            twm, _, twk = self._weights("total", False)
+            final_over = twm * (tp["over"] / t_no_push) + twk * market_over
             result["total"] = {
                 "line": line,
                 "over_pct": round(final_over * 100, 2),
                 "under_pct": round((1 - final_over) * 100, 2),
                 "model_over_pct": round(tp["over"] / t_no_push * 100, 2),
+                "market_over_pct": round(market_over * 100, 2),
+                "market_source": total_src,
+                "odds": {"over": o_odds, "under": u_odds},
                 **self._pick([
                     ("OVER", final_over * t_no_push, tp["push"], o_odds),
                     ("UNDER", (1 - final_over) * t_no_push, tp["push"], u_odds),
-                ], bankroll),
+                ], bankroll, "total"),
             }
 
         # Moneyline
         if "moneyline_home" in game and "moneyline_away" in game:
             ml = dist.moneyline_probs(margin, cfg.spread_sd)
-            market_ml, _, _ = remove_vig(game["moneyline_home"], game["moneyline_away"])
-            final_ml = _blend(ml["home_win"], market_ml, cfg.market_weight)
+            market_ml, _, ml_src = _market_fair(game, "moneyline", game["moneyline_home"], game["moneyline_away"])
+            mwm, _, mwk = self._weights("moneyline", False)
+            final_ml = mwm * ml["home_win"] + mwk * market_ml
             result["moneyline"] = {
                 "odds": {"home": game["moneyline_home"], "away": game["moneyline_away"]},
                 "home_win_pct": round(final_ml * 100, 2),
                 "model_home_win_pct": round(ml["home_win"] * 100, 2),
+                "market_home_win_pct": round(market_ml * 100, 2),
+                "market_source": ml_src,
                 **self._pick([
                     ("HOME", final_ml, 0.0, game["moneyline_home"]),
                     ("AWAY", 1 - final_ml, 0.0, game["moneyline_away"]),
-                ], bankroll),
+                ], bankroll, "moneyline"),
             }
 
         # Player prop
@@ -188,7 +238,7 @@ class LineForgeNBA:
                 **self._pick([
                     ("OVER", final_over * p_no_push, pp["push"], o_odds),
                     ("UNDER", (1 - final_over) * p_no_push, pp["push"], u_odds),
-                ], bankroll),
+                ], bankroll, "player_prop"),
             }
 
         for market in ("spread", "total", "moneyline", "player_prop"):

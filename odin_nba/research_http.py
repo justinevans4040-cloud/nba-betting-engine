@@ -19,6 +19,7 @@ ALLOWED_HOSTS = frozenset(
         "fantasy.espn.com",
         "www.covers.com",
         "covers.com",
+        "api.actionnetwork.com",
     }
 )
 

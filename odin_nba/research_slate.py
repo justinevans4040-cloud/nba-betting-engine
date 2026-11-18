@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .availability import news_points
 from .research_fantasy import fetch_fantasy_board, top_prop_candidate
+from .books import espn_quotes, fetch_action_network, market_consensus
 from .research_injuries import (
-    fetch_event_injuries,
+    fetch_event_injuries_checked,
     fetch_league_injuries,
     injury_net_for,
     news_from_summary,
@@ -35,6 +38,22 @@ def _team_block(
         "def_rtg": float(src.get("def_rtg", 112.0 - net / 2)),
         "pace": float(src.get("pace", 100.0)),
     }
+
+
+def _rest_from_dates(dates: list[str], tip_utc_date: str) -> float | None:
+    """Days of rest before a game (same cap as history rows: 0..5), using the
+    UTC tip-off date convention of the schedule cache. None = unknown."""
+    prior = [d for d in dates or [] if d < tip_utc_date]
+    if not prior:
+        return None
+    gap = (datetime.strptime(tip_utc_date, "%Y-%m-%d") - datetime.strptime(prior[-1], "%Y-%m-%d")).days - 1
+    return float(max(0, min(gap, 5)))
+
+
+def _alert(alerts: list[str], msg: str) -> None:
+    alerts.append(msg)
+    print(f"ODIN_NBA_DATA_HEALTH_ALERT {msg}", file=sys.stderr, flush=True)
+    print(f"ODIN_NBA_DATA_HEALTH_ALERT {msg}", flush=True)
 
 
 def build_research_pack(
@@ -63,23 +82,71 @@ def build_research_pack(
     if sum(len(v) for v in fantasy.values()) < 50:
         fantasy = fetch_fantasy_board(fantasy_season - 1, id_to_abbr=id_map)
 
+    alerts: list[str] = []
+    refresh_log: list[dict[str, Any]] = []
     league_inj = fetch_league_injuries()
+    if not league_inj:
+        # An empty league board means the fetch failed (the league always has
+        # injuries listed); refresh once more before relying on event pages.
+        time.sleep(2)
+        league_inj = fetch_league_injuries()
+        refresh_log.append({"what": "league_injuries", "ok": bool(league_inj)})
     events = scoreboard_events(dates)
+    an_quotes, an_meta = fetch_action_network(dates)
+    refresh_log.append({"what": "action_network_odds", **an_meta})
     # Slate calendar date for rest (YYYYMMDD -> YYYY-MM-DD)
     as_of = f"{dates[:4]}-{dates[4:6]}-{dates[6:8]}" if len(dates) == 8 and dates.isdigit() else dates
     packs = []
     for ev in events:
         home_abbr = ev["home"]["abbr"]
         away_abbr = ev["away"]["abbr"]
+        if ev.get("completed"):
+            packs.append({"event": ev, "game": None, "skip_reason": "game_completed"})
+            continue
         books = fetch_event_books(ev["event_id"], home_abbr)
         cons = consensus(books)
+        quotes = espn_quotes(books) + list(an_quotes.get((home_abbr, away_abbr)) or [])
+        market = market_consensus(quotes)
+        if "spread" not in market:
+            # Refresh, do not skip: re-pull both sources once before giving up.
+            time.sleep(2)
+            books = fetch_event_books(ev["event_id"], home_abbr)
+            cons = consensus(books)
+            an_retry, meta = fetch_action_network(dates)
+            quotes = espn_quotes(books) + list(an_retry.get((home_abbr, away_abbr)) or [])
+            market = market_consensus(quotes)
+            refresh_log.append({"what": "odds_refetch", "event": ev["event_id"], "ok": "spread" in market})
         covers = covers_consensus_hint(home_abbr, away_abbr)
-        event_inj = fetch_event_injuries(ev["event_id"])
+        event_inj, event_inj_ok = fetch_event_injuries_checked(ev["event_id"])
+        if not event_inj_ok:
+            time.sleep(2)
+            event_inj, event_inj_ok = fetch_event_injuries_checked(ev["event_id"])
+            refresh_log.append({"what": "event_injuries_refetch", "event": ev["event_id"], "ok": event_inj_ok})
         # Prefer event-level injuries, fall back to league board
         inj_board = {
             home_abbr: event_inj.get(home_abbr) or league_inj.get(home_abbr) or [],
             away_abbr: event_inj.get(away_abbr) or league_inj.get(away_abbr) or [],
         }
+        injuries_verified = bool(event_inj_ok or league_inj)
+        tip = str(ev.get("start") or "")
+        tip_utc_date = tip[:10] if len(tip) >= 10 else as_of
+        home_rest = _rest_from_dates((team_ratings.get(home_abbr) or {}).get("game_dates") or [], tip_utc_date)
+        away_rest = _rest_from_dates((team_ratings.get(away_abbr) or {}).get("game_dates") or [], tip_utc_date)
+        ratings_ok = bool(team_ratings.get(home_abbr)) and bool(team_ratings.get(away_abbr))
+        freshness = {
+            "odds_sources": sorted({q["source"] for q in quotes}),
+            "odds_books": market.get("book_count", 0),
+            "odds_fetched_at": an_meta.get("fetched_at"),
+            "injuries_verified": injuries_verified,
+            "injury_sources": [s for s, ok in (("espn_summary", event_inj_ok), ("espn_league", bool(league_inj))) if ok],
+            "ratings_present": ratings_ok,
+            "rest_known": home_rest is not None and away_rest is not None,
+            "lineups": "not published by free sources pregame; injury statuses are the lineup signal",
+        }
+        freshness["verified"] = bool(freshness["odds_books"] and injuries_verified and ratings_ok and freshness["rest_known"])
+        if not freshness["verified"]:
+            missing = [k for k in ("odds_books", "injuries_verified", "ratings_present", "rest_known") if not freshness[k]]
+            _alert(alerts, f"{away_abbr}@{home_abbr}: inputs still missing after refresh: {', '.join(missing)}")
         news = news_from_summary(ev["event_id"])
         shared_news = news.get("shared") or []
         home_news = shared_news
@@ -93,20 +160,26 @@ def build_research_pack(
         inj_net = injury_net_for(home_abbr, away_abbr, inj_board)
         n_net = news_points(home_news) - news_points(away_news)
 
-        if cons.get("home_spread") is None:
-            # Cannot price without a spread; keep research-only record.
-            packs.append({"event": ev, "game": None, "skip_reason": "no_consensus_spread"})
+        if "spread" not in market:
+            # Both odds sources were refreshed and still have no two-sided spread.
+            _alert(alerts, f"{away_abbr}@{home_abbr}: no two-sided spread quote from any source after refresh")
+            packs.append({"event": ev, "game": None, "skip_reason": "no_market_after_refresh",
+                          "freshness": freshness})
             continue
+        sp = market["spread"]
         game = {
             "home_team": _team_block(ev["home"]["name"], home_abbr, team_ratings),
             "away_team": _team_block(ev["away"]["name"], away_abbr, team_ratings),
-            "home_rest": float(home_rt.get("rest_days", 1)),
-            "away_rest": float(away_rt.get("rest_days", 1)),
+            "home_rest": float(home_rest if home_rest is not None else home_rt.get("rest_days", 1)),
+            "away_rest": float(away_rest if away_rest is not None else away_rt.get("rest_days", 1)),
             "home_travel_miles": 0,
             "away_travel_miles": 0,
-            "vegas_spread": float(cons["home_spread"]),
-            "spread_odds_home": -110,
-            "spread_odds_away": -110,
+            "vegas_spread": float(sp["line"]),
+            "spread_odds_home": int(sp["best_a"]["odds"]),
+            "spread_odds_away": int(sp["best_b"]["odds"]),
+            "market": market,
+            "freshness": freshness,
+            "commence_time": tip,
             "home_injuries": inj_board.get(home_abbr, []),
             "away_injuries": inj_board.get(away_abbr, []),
             "home_news": home_news,
@@ -133,25 +206,17 @@ def build_research_pack(
                 ],
             },
         }
-        if cons.get("total") is not None:
-            game["vegas_total"] = float(cons["total"])
-            game["total_over_odds"] = -110
-            game["total_under_odds"] = -110
-        if cons.get("moneyline_home") is not None and cons.get("moneyline_away") is not None:
-            game["moneyline_home"] = int(cons["moneyline_home"])
-            game["moneyline_away"] = int(cons["moneyline_away"])
+        if "total" in market:
+            game["vegas_total"] = float(market["total"]["line"])
+            game["total_over_odds"] = int(market["total"]["best_a"]["odds"])
+            game["total_under_odds"] = int(market["total"]["best_b"]["odds"])
+        if "moneyline" in market:
+            game["moneyline_home"] = int(market["moneyline"]["best_a"]["odds"])
+            game["moneyline_away"] = int(market["moneyline"]["best_b"]["odds"])
         if prop and prop.get("projected_stat") is not None:
-            # Default prop line near projection so engine can price; real book line replaces when known.
-            proj = float(prop["projected_stat"])
-            game["sample_player_prop"] = {
-                "player_name": prop["player_name"],
-                "stat": prop["stat"],
-                "line": round(proj * 2) / 2 - 0.5,
-                "projected_stat": proj,
-                "over_odds": -115,
-                "under_odds": -105,
-                "source": prop.get("source"),
-            }
+            # Research only: no free source publishes the real prop line, and a
+            # line invented near the projection is not a market to bet against.
+            game["research"]["prop_candidate"] = {k: prop.get(k) for k in ("player_name", "stat", "projected_stat", "source")}
         packs.append({"event": ev, "game": game})
 
     return {
@@ -159,6 +224,8 @@ def build_research_pack(
         "dates": dates,
         "event_count": len(packs),
         "events": packs,
+        "data_health_alerts": alerts,
+        "refresh_log": refresh_log,
     }
 
 

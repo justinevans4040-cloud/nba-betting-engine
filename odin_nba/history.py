@@ -26,9 +26,27 @@ def load_history_csv(path: str | Path) -> dict[str, np.ndarray]:
     if missing:
         raise ValueError(f"{path} is missing columns: {', '.join(missing)}")
     rows.sort(key=lambda r: r["date"])
+    rows, rejected = _valid_rows(rows)
+    if rejected:
+        import sys
+        print(f"ODIN_NBA_DATA_HEALTH_ALERT {path}: {rejected} rows rejected (closing_spread is not a point spread)",
+              file=sys.stderr)
     data = {c: np.array([float(r[c]) for r in rows]) for c in REQUIRED_COLUMNS if c != "date"}
     data["date"] = np.array([r["date"] for r in rows])
     return data
+
+
+def _valid_rows(rows: list[dict]) -> tuple[list[dict], int]:
+    """Drop rows whose closing_spread is not a half-point line no larger than the
+    biggest final margin in the file (catches American odds like -110 stored as
+    a spread, which corrupted the 2022-23 season)."""
+    bound = max(abs(float(r["home_margin"])) for r in rows)
+    good = []
+    for r in rows:
+        v = float(r["closing_spread"])
+        if abs(v) <= bound and abs(v * 2 - round(v * 2)) < 1e-9:
+            good.append(r)
+    return good, len(rows) - len(good)
 
 
 def cover_labels(data: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
