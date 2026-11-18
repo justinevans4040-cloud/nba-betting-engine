@@ -108,8 +108,11 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dates", default="today", help="YYYYMMDD or 'today'")
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA)
-    p.add_argument("--fantasy-season", type=int, default=2025)
-    p.add_argument("--ratings-season", type=int, default=2025)
+    # ESPN NBA seasons are labeled by the year they end (2026-27 -> 2027).
+    _now = datetime.now(timezone.utc)
+    _season = _now.year + 1 if _now.month >= 8 else _now.year
+    p.add_argument("--fantasy-season", type=int, default=_season)
+    p.add_argument("--ratings-season", type=int, default=_season)
     p.add_argument("--history", type=Path, default=DEFAULT_HISTORY)
     p.add_argument("--bankroll", type=float, default=10_000.0)
     p.add_argument("--skip-price", action="store_true")
@@ -119,7 +122,11 @@ def main() -> int:
         dates = datetime.now(timezone.utc).strftime("%Y%m%d")
 
     as_of = f"{dates[:4]}-{dates[4:6]}-{dates[6:8]}"
-    cache = args.data_root / "schedule-cache-2018-2025.json"
+    # Prefer the cache kept current by tools/update_nba_history.py; the
+    # 2018-2025 file stops at 2025-04-13 and made ratings stale.
+    cache = args.data_root / "schedule-cache-current.json"
+    if not cache.is_file():
+        cache = args.data_root / "schedule-cache-2018-2025.json"
     print(f"research slate dates={dates} ratings_season={args.ratings_season}", flush=True)
     ratings = fetch_league_ratings(
         args.ratings_season,
@@ -144,12 +151,33 @@ def main() -> int:
         picks_dir.mkdir(parents=True, exist_ok=True)
         latest = picks_dir / "latest.json"
         stamped = picks_dir / f"picks-{dates}.json"
-        payload = json.dumps(picks, indent=2)
-        latest.write_text(payload, encoding="utf-8")
-        stamped.write_text(payload, encoding="utf-8")
+        # Always stamp today's run. Do not clobber latest.json with an empty
+        # off-day slate when a prior priced slate already exists.
+        stamped.write_text(json.dumps(picks, indent=2), encoding="utf-8")
+        if picks["priced_ok"] > 0:
+            latest.write_text(json.dumps(picks, indent=2), encoding="utf-8")
+            target = latest
+        elif latest.is_file():
+            try:
+                prev = json.loads(latest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                prev = {}
+            if int(prev.get("priced_ok") or 0) > 0:
+                print(
+                    f"off-day/empty slate: kept previous latest "
+                    f"(dates={prev.get('dates')} priced_ok={prev.get('priced_ok')})",
+                    flush=True,
+                )
+                target = latest
+            else:
+                latest.write_text(json.dumps(picks, indent=2), encoding="utf-8")
+                target = latest
+        else:
+            latest.write_text(json.dumps(picks, indent=2), encoding="utf-8")
+            target = latest
         print(
             f"priced_ok={picks['priced_ok']} priced_fail={picks['priced_fail']} "
-            f"neural={picks['neural'].get('enabled')} -> {latest}",
+            f"neural={picks['neural'].get('enabled')} -> {target}",
             flush=True,
         )
     return 0
