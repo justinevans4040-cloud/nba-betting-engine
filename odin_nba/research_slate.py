@@ -12,6 +12,8 @@ from typing import Any
 from .availability import news_points
 from .research_fantasy import fetch_fantasy_board, top_prop_candidate
 from .books import espn_quotes, fetch_action_network, market_consensus
+from .odds_gap import _nickname, fetch_odds_gap
+from .quote_validation import clean_quotes, load_config as load_odds_validation
 from .research_injuries import (
     fetch_event_injuries_checked,
     fetch_league_injuries,
@@ -94,6 +96,23 @@ def build_research_pack(
     events = scoreboard_events(dates)
     an_quotes, an_meta = fetch_action_network(dates)
     refresh_log.append({"what": "action_network_odds", **an_meta})
+    slate_teams = {}
+    for ev in events:
+        for side in ("home", "away"):
+            slate_teams[_nickname(ev[side].get("name"))] = ev[side]["abbr"]
+    og_quotes, og_meta = fetch_odds_gap(slate_teams)
+    refresh_log.append({"what": "odds_gap_odds", **og_meta})
+    if og_meta.get("status") == "FAILED":
+        _alert(alerts, "odds_gap line shop failed after 3 attempts; priced from Action Network + ESPN only")
+    vcfg = load_odds_validation()
+
+    def _validated(quotes_in):
+        kept, vrep = clean_quotes(quotes_in, vcfg)
+        mk = market_consensus(kept)
+        mk["validation"] = {k: vrep[k] for k in ("input_quotes", "kept_quotes", "critical", "warn", "operators")}
+        mk["validation"]["dropped"] = vrep["dropped_markets"] + vrep["dropped_quotes"]
+        mk["reference_lines"] = vrep["reference_lines"]
+        return kept, mk
     # Slate calendar date for rest (YYYYMMDD -> YYYY-MM-DD)
     as_of = f"{dates[:4]}-{dates[4:6]}-{dates[6:8]}" if len(dates) == 8 and dates.isdigit() else dates
     packs = []
@@ -105,16 +124,19 @@ def build_research_pack(
             continue
         books = fetch_event_books(ev["event_id"], home_abbr)
         cons = consensus(books)
-        quotes = espn_quotes(books) + list(an_quotes.get((home_abbr, away_abbr)) or [])
-        market = market_consensus(quotes)
+        quotes = (espn_quotes(books) + list(an_quotes.get((home_abbr, away_abbr)) or [])
+                  + list(og_quotes.get((home_abbr, away_abbr)) or []))
+        quotes, market = _validated(quotes)
         if "spread" not in market:
             # Refresh, do not skip: re-pull both sources once before giving up.
             time.sleep(2)
             books = fetch_event_books(ev["event_id"], home_abbr)
             cons = consensus(books)
             an_retry, meta = fetch_action_network(dates)
-            quotes = espn_quotes(books) + list(an_retry.get((home_abbr, away_abbr)) or [])
-            market = market_consensus(quotes)
+            og_retry, _ = fetch_odds_gap(slate_teams)
+            quotes = (espn_quotes(books) + list(an_retry.get((home_abbr, away_abbr)) or [])
+                      + list(og_retry.get((home_abbr, away_abbr)) or []))
+            quotes, market = _validated(quotes)
             refresh_log.append({"what": "odds_refetch", "event": ev["event_id"], "ok": "spread" in market})
         covers = covers_consensus_hint(home_abbr, away_abbr)
         event_inj, event_inj_ok = fetch_event_injuries_checked(ev["event_id"])
@@ -137,6 +159,7 @@ def build_research_pack(
             "odds_sources": sorted({q["source"] for q in quotes}),
             "odds_books": market.get("book_count", 0),
             "odds_fetched_at": an_meta.get("fetched_at"),
+            "odds_feed_status": {"action_network": an_meta.get("status"), "odds_gap": og_meta.get("status")},
             "injuries_verified": injuries_verified,
             "injury_sources": [s for s, ok in (("espn_summary", event_inj_ok), ("espn_league", bool(league_inj))) if ok],
             "ratings_present": ratings_ok,
@@ -198,6 +221,7 @@ def build_research_pack(
                 "sources": [
                     "espn_scoreboard",
                     "espn_odds_providers",
+                    *sorted({q["source"] for q in quotes} - {"espn"}),
                     "espn_injuries",
                     "espn_fantasy",
                     "espn_team_stats",

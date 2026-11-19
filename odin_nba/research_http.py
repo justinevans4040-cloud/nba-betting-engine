@@ -20,6 +20,7 @@ ALLOWED_HOSTS = frozenset(
         "www.covers.com",
         "covers.com",
         "api.actionnetwork.com",
+        "theoddsgap.com",
     }
 )
 

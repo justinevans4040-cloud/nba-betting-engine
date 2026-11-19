@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 
 SB = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={d}&limit=50"
 ODDS = "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/{e}/competitions/{e}/odds"
+TEAMS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 FIELDS = ["date", "home_net", "away_net", "home_rest", "away_rest", "injury_net", "news_net", "closing_spread", "home_margin"]
 
 
@@ -66,6 +67,28 @@ def day_games(d: date):
             "season": int(season.get("year") or 0),
         })
     return out
+
+
+def franchise_ids():
+    """ESPN ids of the league's franchises. All-Star and other exhibition
+    teams (STARS, WORLD, STRIPES, ...) are not in this list. Empty on failure."""
+    data = get(TEAMS) or {}
+    return {str((t.get("team") or {}).get("id")) for s in data.get("sports") or [] for lg in s.get("leagues") or []
+            for t in lg.get("teams") or [] if (t.get("team") or {}).get("id") is not None}
+
+
+def mark_exhibitions(games, ids):
+    """Flag games involving a non-franchise team. They have no betting market,
+    so they are excluded from spread retries and from history (kept in the
+    cache, never deleted). Returns the number newly flagged."""
+    if not ids:
+        return 0
+    n = 0
+    for g in games:
+        ex = str(g.get("home_id")) not in ids or str(g.get("away_id")) not in ids
+        if ex and not g.get("exhibition"):
+            g["exhibition"] = True; n += 1
+    return n
 
 
 def closing_spread(event_id):
@@ -129,7 +152,7 @@ def main():
     p.add_argument("--out-dir", required=True)
     p.add_argument("--start", default="auto")
     p.add_argument("--cache-name", default="schedule-cache-current.json")
-    p.add_argument("--end", default=None, help="inclusive; default yesterday")
+    p.add_argument("--end", default=None, help="inclusive; default today (only completed games are taken)")
     p.add_argument("--verify-only", action="store_true")
     a = p.parse_args()
     old = json.load(open(a.cache))
@@ -150,13 +173,18 @@ def main():
         start = date.fromisoformat(max(str(g["date"]) for g in old)) - timedelta(days=3)
     else:
         start = date.fromisoformat(a.start)
-    end = date.fromisoformat(a.end) if a.end else date.today() - timedelta(days=1)
+    # Today is included so games that finished before an evening run settle
+    # that night instead of waiting for the next morning (day_games keeps
+    # completed games only).
+    end = date.fromisoformat(a.end) if a.end else date.today()
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     with ThreadPoolExecutor(6) as ex:
         new = [g for lst in ex.map(day_games, days) for g in lst if g["id"] not in old_ids]
     with ThreadPoolExecutor(6) as ex:
         spreads = list(ex.map(closing_spread, [g["id"] for g in new]))
     providers = defaultdict(int)
+    ids = franchise_ids()
+    flagged = mark_exhibitions(old + new, ids)
     for g, (sp, prov) in zip(new, spreads):
         g["closing_spread"] = sp; providers[prov or "none"] += 1
     # Games cached earlier without a usable closing spread are re-fetched every
@@ -164,7 +192,7 @@ def main():
     bound = max(abs(float(g["home_margin"])) for g in old + new)
     def _spread_ok(v):  # a point spread: half-point steps, no larger than any final margin seen
         return v is not None and abs(float(v)) <= bound and abs(float(v) * 2 - round(float(v) * 2)) < 1e-9
-    retry = [g for g in old if "closing_spread" in g and not _spread_ok(g["closing_spread"])]
+    retry = [g for g in old if "closing_spread" in g and not g.get("exhibition") and not _spread_ok(g["closing_spread"])]
     if retry:
         with ThreadPoolExecutor(6) as ex:
             again = list(ex.map(closing_spread, [g["id"] for g in retry]))
@@ -181,7 +209,8 @@ def main():
         os.replace(tmp, path)
     atomic(f"{a.out_dir}/{a.cache_name}", json.dumps(merged))
     new_ids = {g["id"] for g in new} | fixed_ids
-    rows = [r for r in build_rows(merged, new_ids) if _spread_ok(r["closing_spread"])]
+    exhibition_ids = {g["id"] for g in merged if g.get("exhibition")}
+    rows = [r for r in build_rows(merged, new_ids - exhibition_ids) if _spread_ok(r["closing_spread"])]
     with open(a.history) as f:
         base = f.read().rstrip("\n") + "\n"
     import io
@@ -199,7 +228,10 @@ def main():
                "spread_providers": dict(providers), "first": min((g["date"] for g in new), default=None),
                "last": max((g["date"] for g in new), default=None), "cache_total": len(merged)}
     summary["spread_retry"] = {"retried": len(retry), "fixed": len(fixed_ids)}
-    still = [g["id"] for g in merged if "closing_spread" in g and not _spread_ok(g["closing_spread"])]
+    summary["exhibition_games"] = {"flagged_this_run": flagged, "total": len(exhibition_ids),
+                                   "franchise_list_ok": bool(ids)}
+    still = [g["id"] for g in merged if "closing_spread" in g and not g.get("exhibition")
+             and not _spread_ok(g["closing_spread"])]
     summary["games_without_valid_spread"] = len(still)
     if still:
         print(f"ODIN_NBA_DATA_HEALTH_ALERT {len(still)} completed games still have no valid closing spread "
