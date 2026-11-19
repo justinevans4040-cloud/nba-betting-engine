@@ -59,7 +59,14 @@ def cmd_settle(a, cfg):
 def cmd_gates(a, cfg):
     hist = load_history_csv(a.history)
     with L.connect(a.data_root / "nba_ledger.sqlite3") as con:
-        g = L.build_gates(hist, con, int(cfg["min_train_games"]), int(cfg["min_settled_samples"]))
+        ev_path = a.data_root / "calibration" / "nba_history_scorecard.json"
+        try:
+            evidence = json.loads(ev_path.read_text()) if ev_path.is_file() else None
+        except (OSError, ValueError):
+            evidence = None
+        g = L.build_gates(hist, con, int(cfg["min_train_games"]), int(cfg["min_settled_samples"]),
+                          history_evidence=evidence, min_history_bets=int(cfg.get("min_history_bets") or 0),
+                          min_live_bets=int(cfg.get("min_live_bets_to_contradict") or 0))
     L.write_json(a.data_root / "calibration" / "nba_market_gates.json", g)
     return {m: {"actionable": v["actionable"], "reason": v["reason"]} for m, v in g["markets"].items()}
 

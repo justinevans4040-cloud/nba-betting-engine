@@ -260,22 +260,73 @@ def ledger_gate(con: sqlite3.Connection, market: str, min_samples: int) -> dict:
             else "walk-forward gain over the market is not credibly positive"}
 
 
-def build_gates(history: dict, con: sqlite3.Connection, min_train: int, min_samples: int) -> dict:
+def history_gate(evidence: dict | None, market: str, min_history_bets: int, min_live_bets: int) -> dict:
+    """Long-history check from tools/nba_history_score.py (real closing prices, walk-forward by season).
+    Passes only when the model side's ROI over >= min_history_bets priced out-of-sample bets has a 95% CI lower
+    bound above zero AND the live ledger sample does not contradict it (fewer than min_live_bets, or its ROI CI
+    upper bound above zero). Missing evidence never passes."""
+    if not evidence:
+        return {"pass": False, "reason": "no history evidence file"}
+    hist = (((evidence.get("history") or {}).get(market) or {}).get("refit") or {}).get("all") or {}
+    live = (evidence.get("live_ledger") or {}).get(market) or {}
+    n, ci = int(hist.get("priced_n") or 0), hist.get("roi_ci")
+    summary = {"history_priced_bets": n, "history_roi": hist.get("roi"), "history_roi_ci": ci,
+               "history_logloss_model": hist.get("logloss_model"), "history_logloss_market": hist.get("logloss_market"),
+               "live_n": live.get("n"), "live_roi": live.get("roi"), "live_roi_ci": live.get("roi_ci"),
+               "evidence_generated_at": evidence.get("generated_at")}
+    if n < min_history_bets or not ci:
+        return {"pass": False, **summary, "reason": f"history too small: {n} priced bets, need {min_history_bets}"}
+    contra = bool((live.get("n") or 0) >= min_live_bets and live.get("roi_ci") and live["roi_ci"][1] < 0)
+    ok = bool(ci[0] > 0 and not contra)
+    if ok:
+        why = f"history ROI {hist.get('roi'):+.1%} on {n} priced bets, 95% CI lower bound {ci[0]:+.1%} > 0"
+    elif ci[0] <= 0:
+        why = (f"no proven edge: {n} out-of-sample priced bets, ROI {hist.get('roi'):+.1%}, "
+               f"95% CI [{ci[0]:+.1%}, {ci[1]:+.1%}] not above zero")
+    else:
+        why = f"history positive but live ledger contradicts (ROI CI upper {live['roi_ci'][1]:+.1%} < 0)"
+    return {"pass": ok, **summary, "reason": why}
+
+
+def _with_history(gate: dict, hist: dict | None) -> dict:
+    """A market is actionable only if its existing gate AND the long-history gate both pass."""
+    if hist is None:
+        return gate
+    out = dict(gate)
+    out["history_gate"] = hist
+    if not hist["pass"]:
+        out["actionable"] = False
+        out["reason"] = f"{hist['reason']}; {gate.get('reason')}"
+    return out
+
+
+def build_gates(history: dict, con: sqlite3.Connection, min_train: int, min_samples: int,
+                history_evidence: dict | None = None, min_history_bets: int = 0,
+                min_live_bets: int = 0) -> dict:
     spread = spread_walk_forward(history, min_train)
     ci = spread["gain_vs_market_ci"]
     sp_ok = bool(ci and ci[0] > 0)
+
+    def hg(market):
+        if history_evidence is None and not min_history_bets:
+            return None          # legacy call (tests / no history configured)
+        return history_gate(history_evidence, market, min_history_bets, min_live_bets)
+
     gates = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "method": "walk-forward by season (spread, history) / expanding window (ledger); actionable iff lower 95% "
                   "bootstrap bound of log-loss gain vs de-vigged market > 0",
         "min_settled_samples": min_samples,
+        "history_rule": ("and, when configured, the long walk-forward history at real closing prices must show model-side "
+                         f"ROI with a 95% CI lower bound above zero over >= {min_history_bets} priced bets, not contradicted "
+                         f"by the live ledger (>= {min_live_bets} bets with ROI CI upper bound below zero)"),
         "markets": {
-            "spread": {"actionable": sp_ok, "weights": spread["weights"], "evidence": spread,
+            "spread": _with_history({"actionable": sp_ok, "weights": spread["weights"], "evidence": spread,
                        "reason": "walk-forward log-loss gain over market is credibly positive" if sp_ok else
                        f"walk-forward on {spread['n_oos']} games: gain vs market CI {[round(c, 5) for c in ci] if ci else None}"
-                       " is not above zero"},
-            "total": ledger_gate(con, "total", min_samples),
-            "moneyline": ledger_gate(con, "moneyline", min_samples),
+                       " is not above zero"}, hg("spread")),
+            "total": _with_history(ledger_gate(con, "total", min_samples), hg("total")),
+            "moneyline": _with_history(ledger_gate(con, "moneyline", min_samples), hg("moneyline")),
             "player_prop": {"actionable": False, "reason": "no real prop lines from a free source; nothing to calibrate against"},
         },
     }
