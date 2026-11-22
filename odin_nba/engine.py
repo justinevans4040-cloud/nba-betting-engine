@@ -189,6 +189,7 @@ class LineForgeNBA:
                 "line": line,
                 "over_pct": round(final_over * 100, 2),
                 "under_pct": round((1 - final_over) * 100, 2),
+                "push_pct": round(tp["push"] * 100, 6),
                 "model_over_pct": round(tp["over"] / t_no_push * 100, 2),
                 "market_over_pct": round(market_over * 100, 2),
                 "market_source": total_src,

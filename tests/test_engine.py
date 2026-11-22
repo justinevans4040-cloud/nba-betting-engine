@@ -125,6 +125,17 @@ class NetworkTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
+    def test_integer_total_publishes_push_probability_for_ev(self):
+        result = LineForgeNBA().analyze(game(vegas_total=220.0))
+        total = result["total"]
+        push = total["push_pct"] / 100
+        self.assertGreater(push, 0)
+        p = total["over_pct"] / 100 * (1 - push)
+        odds = total["odds"]["over"]
+        profit = odds / 100 if odds > 0 else 100 / -odds
+        ev = p * profit - (1 - p - push)
+        self.assertAlmostEqual(ev * 100, total["ev_pct"]["OVER"], delta=0.02)
+
     def setUp(self):
         self.engine = LineForgeNBA()
 
