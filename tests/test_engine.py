@@ -151,11 +151,10 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(r["spread"]["pick"], "AWAY")
         self.assertGreater(r["spread"]["stake"], 0)
 
-    def test_fair_line_passes(self):
+    def test_fair_line_still_has_a_pick(self):
         margin = self.engine.analyze(SAMPLE)["projection"]["home_margin"]
         r = self.engine.analyze(game(vegas_spread=-round(margin * 2) / 2))
-        self.assertEqual(r["spread"]["pick"], "PASS")
-        self.assertEqual(r["spread"]["stake"], 0.0)
+        self.assertIn(r["spread"]["pick"], ("HOME", "AWAY"))
 
     def test_cover_falls_as_spread_grows(self):
         finals = [self.engine.analyze(game(vegas_spread=s))["spread"]["home_cover_pct"]["final"]
@@ -170,9 +169,9 @@ class EngineTests(unittest.TestCase):
                   for s in (-2.5, -6.5, -12.5, -20.5)]
         self.assertEqual(finals, sorted(finals, reverse=True))
 
-    def test_network_off_is_reported(self):
+    def test_network_off_still_picks(self):
         r = self.engine.analyze(SAMPLE)
-        self.assertTrue(any("Neural network is off" in w for w in r["warnings"]))
+        self.assertIn(r["spread"]["pick"], ("HOME", "AWAY"))
 
     def test_optional_markets_skipped(self):
         g = game()

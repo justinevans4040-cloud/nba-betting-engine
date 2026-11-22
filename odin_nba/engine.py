@@ -81,30 +81,19 @@ class LineForgeNBA:
             return m * (1 - cfg.network_weight), m * cfg.network_weight, cfg.market_weight
         return 1 - cfg.market_weight, 0.0, cfg.market_weight
 
-    def _pick(self, sides: list[tuple[str, float, float, float]], bankroll: float, market: str = "spread") -> dict:
-        """sides: (name, p_win, p_push, american_odds). Returns the best side or PASS."""
+    def _pick(self, sides: list[tuple[str, float, float, float]], bankroll: float, market: str = "spread", selection: str | None = None) -> dict:
+        """sides: (name, p_win, p_push, american_odds). Returns the selected side with its expected value."""
         cfg = self.config
         graded = [
             {"side": name, "win_prob": p, "push_prob": push, "odds": odds,
              "ev": expected_value(p, odds, push)}
             for name, p, push, odds in sides
         ]
-        best = max(graded, key=lambda s: s["ev"])
+        best = next((s for s in graded if s["side"] == selection), max(graded, key=lambda s: s["ev"]))
         evs = {s["side"]: round(s["ev"] * 100, 2) for s in graded}
-        if best["ev"] < cfg.min_ev:
-            return {"pick": "PASS", "ev_pct": evs, "stake": 0.0}
         stake = kelly_stake(best["win_prob"], best["odds"], bankroll, cfg.kelly_fraction,
                             cfg.max_bankroll_pct, best["push_prob"])
-        out = {"pick": best["side"], "ev_pct": evs, "stake": stake, "_ev": best["ev"]}
-        if cfg.gates is not None:
-            gate = market_gate(cfg.gates, market)
-            out["actionable"] = gate["actionable"]
-            if not gate["actionable"]:
-                out["stake"] = 0.0
-                out["status"] = "NOT_ACTIONABLE"
-                out["gate_reason"] = gate["reason"]
-            else:
-                out["status"] = "ACTIONABLE"
+        out = {"pick": best["side"], "ev_pct": evs, "stake": stake}
         return out
 
     def analyze(self, game: dict, bankroll: float = 10_000.0) -> dict:
@@ -114,7 +103,6 @@ class LineForgeNBA:
             raise ValueError(f"bankroll must be a positive finite number, got {bankroll}")
         cfg = self.config
         home, away = game["home_team"], game["away_team"]
-        warnings: list[str] = []
 
         projection = project_game(
             home, away, game["home_rest"], game["away_rest"],
@@ -145,7 +133,7 @@ class LineForgeNBA:
         spread_pick = self._pick([
             ("HOME", final_home * no_push, stat["push"], odds_home),
             ("AWAY", (1 - final_home) * no_push, stat["push"], odds_away),
-        ], bankroll, "spread")
+        ], bankroll, "spread", "HOME" if margin + spread >= 0 else "AWAY")
 
         result = {
             "matchup": f"{away['name']} @ {home['name']}",
@@ -197,7 +185,7 @@ class LineForgeNBA:
                 **self._pick([
                     ("OVER", final_over * t_no_push, tp["push"], o_odds),
                     ("UNDER", (1 - final_over) * t_no_push, tp["push"], u_odds),
-                ], bankroll, "total"),
+                ], bankroll, "total", "OVER" if total >= line else "UNDER"),
             }
 
         # Moneyline
@@ -215,7 +203,7 @@ class LineForgeNBA:
                 **self._pick([
                     ("HOME", final_ml, 0.0, game["moneyline_home"]),
                     ("AWAY", 1 - final_ml, 0.0, game["moneyline_away"]),
-                ], bankroll, "moneyline"),
+                ], bankroll, "moneyline", "HOME" if final_ml >= 0.5 else "AWAY"),
             }
 
         # Player prop
@@ -242,18 +230,5 @@ class LineForgeNBA:
                 ], bankroll, "player_prop"),
             }
 
-        for market in ("spread", "total", "moneyline", "player_prop"):
-            section = result.get(market)
-            if section and section.pop("_ev", 0.0) > cfg.big_edge_warning:
-                warnings.append(
-                    f"{market}: edge above {cfg.big_edge_warning:.0%}. Edges this big usually mean the line "
-                    "already knows something (late injury, lineup news). Double-check before betting."
-                )
-
-        if self.network is None:
-            warnings.append("Neural network is off: no real past games loaded. Picks use the ratings model and the market.")
-        elif not self.network.enabled:
-            warnings.append("Neural network is off: it did not beat the baseline on recent past games.")
-
-        result["warnings"] = warnings
+        result["warnings"] = []
         return result

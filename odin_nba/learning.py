@@ -1,9 +1,4 @@
-"""Walk-forward learning, calibration gates, and the NBA pick/bet ledger.
-
-Everything here is out-of-sample: weights for season S are fitted only on
-games before S, and a market becomes actionable only when the lower 95%
-bootstrap bound of its log-loss gain over the de-vigged market is above zero.
-"""
+"""Walk-forward learning and the NBA prediction ledger."""
 
 from __future__ import annotations
 
@@ -111,6 +106,12 @@ def spread_walk_forward(data: dict, min_train: int) -> dict:
 # ---------------------------------------------------------------- ledger
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS predictions (
+  event_id TEXT NOT NULL, market TEXT NOT NULL, cycle_at TEXT NOT NULL,
+  matchup TEXT, commence_time TEXT, side TEXT, line REAL, odds INTEGER,
+  win_prob REAL, market_prob REAL, edge REAL, ev REAL, graded INTEGER DEFAULT 0,
+  result TEXT, profit REAL, close_line REAL, close_prob REAL, clv REAL, clv_points REAL, close_source TEXT, settled_at TEXT,
+  PRIMARY KEY (event_id, market, cycle_at));
 CREATE TABLE IF NOT EXISTS observations (
   event_id TEXT, matchup TEXT, commence_time TEXT, observed_at TEXT, market TEXT,
   line REAL, odds_a INTEGER, odds_b INTEGER, fair_a REAL, model_a REAL, final_a REAL,
@@ -158,7 +159,7 @@ def record(con: sqlite3.Connection, picks: dict, bankroll: float) -> dict:
             continue
         rep = g["report"]
         commence = g.get("commence_time") or ""
-        if commence and commence <= now:
+        if commence and datetime.fromisoformat(commence.replace("Z", "+00:00")) <= datetime.fromisoformat(now.replace("Z", "+00:00")):
             continue  # only pregame prices count as observations / closing lines
         for market, line, oa, ob, fair, model, final, sec, sides in _sections(rep):
             if oa is None or ob is None or fair is None:
@@ -169,6 +170,15 @@ def record(con: sqlite3.Connection, picks: dict, bankroll: float) -> dict:
                          fair / 100, None if model is None else model / 100, final / 100, g.get("books"),
                          sec.get("pick"), ev, sec.get("stake") or 0.0, int(bool(sec.get("actionable"))),
                          int(bool(g.get("verified")))))
+            if sec.get("pick") in sides and final is not None:
+                first = sec["pick"] == sides[0]
+                conditional_prob = (final if first else 100 - final) / 100
+                side_prob = conditional_prob * (1 - (sec.get("push_pct") or 0) / 100)
+                market_prob = (fair if first else 100 - fair) / 100
+                con.execute("INSERT OR IGNORE INTO predictions (event_id,market,cycle_at,matchup,commence_time,side,line,odds,win_prob,market_prob,edge,ev) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (str(g["event_id"]), market, now, g.get("matchup"), commence,
+                             sec["pick"], line, int(oa if first else ob), side_prob, market_prob,
+                             conditional_prob - market_prob, None if ev is None else ev / 100))
             obs += 1
             if sec.get("actionable") and (sec.get("stake") or 0) > 0 and sec.get("pick") in sides:
                 odds = oa if sec["pick"] == sides[0] else ob
@@ -214,6 +224,22 @@ def settle(con: sqlite3.Connection, finals: dict[str, dict]) -> dict:
             con.execute("INSERT OR REPLACE INTO settled VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (eid, market, commence, line, fair, model, final, outcome, hm, tp, now))
             new += 1
+            prediction = con.execute("SELECT cycle_at, side, line, odds FROM predictions WHERE event_id=? AND market=? AND julianday(cycle_at) < julianday(commence_time) ORDER BY julianday(cycle_at) DESC LIMIT 1", (eid, market)).fetchone()
+            if prediction:
+                cycle_at, side, taken_line, odds = prediction
+                first = side in ("HOME", "OVER")
+                if market == "spread":
+                    score = hm + taken_line
+                    score = score if first else -score
+                elif market == "total":
+                    score = tp - taken_line
+                    score = score if first else -score
+                else:
+                    score = hm if first else -hm
+                result = "P" if score == 0 else ("W" if score > 0 else "L")
+                profit = 0.0 if result == "P" else ((_dec(odds) - 1) if result == "W" else -1.0)
+                con.execute("UPDATE predictions SET graded=1,result=?,profit=?,settled_at=? WHERE event_id=? AND market=? AND cycle_at=?",
+                            (result, profit, now, eid, market, cycle_at))
             for rec in con.execute("SELECT side, line, odds, stake FROM recommendations WHERE event_id=? AND market=?"
                                    " AND result IS NULL", (eid, market)).fetchall():
                 side, rline, odds, stake = rec
@@ -236,16 +262,15 @@ def settle(con: sqlite3.Connection, finals: dict[str, dict]) -> dict:
     return {"settled_market_rows": new, "settled_recommendations": done}
 
 
-def ledger_gate(con: sqlite3.Connection, market: str, min_samples: int) -> dict:
+def fit_market_weights(con: sqlite3.Connection, market: str) -> dict:
     rows = con.execute("SELECT fair_a, model_a, outcome_a FROM settled WHERE market=? AND outcome_a IS NOT NULL"
                        " AND model_a IS NOT NULL ORDER BY commence_time", (market,)).fetchall()
     n = len(rows)
-    if n < min_samples:
-        return {"actionable": False, "n_settled": n,
-                "reason": f"uncalibrated: {n} settled pregame predictions, need {min_samples}",
-                "weights": {"model": 0.0, "network": 0.0, "market": 1.0}}
+    if n == 0:
+        return {"n_settled": 0, "n_walk_forward": 0,
+                "weights": {"model": 0.5, "network": 0.0, "market": 0.5}}
     fair = np.array([r[0] for r in rows]); model = np.array([r[1] for r in rows]); y = np.array([r[2] for r in rows])
-    half = n // 2
+    half = max(1, n // 2)
     gains = []
     for i in range(half, n):  # expanding-window walk-forward
         w = min(GRID, key=lambda w: float(np.mean(_ll(w * model[:i] + (1 - w) * fair[:i], y[:i]))))
@@ -253,33 +278,36 @@ def ledger_gate(con: sqlite3.Connection, market: str, min_samples: int) -> dict:
         gains.append(float(_ll([fair[i]], [y[i]])[0] - _ll([p], [y[i]])[0]))
     ci = boot_ci(gains)
     w_all = min(GRID, key=lambda w: float(np.mean(_ll(w * model + (1 - w) * fair, y))))
-    ok = bool(ci and ci[0] > 0)
-    return {"actionable": ok, "n_settled": n, "n_walk_forward": len(gains), "gain_vs_market_ci": ci,
-            "weights": {"model": w_all, "network": 0.0, "market": 1 - w_all},
-            "reason": "walk-forward log-loss gain over market is credibly positive" if ok
-            else "walk-forward gain over the market is not credibly positive"}
+    if not gains:
+        w_all = 0.5
+    elif fmean(gains) <= 0:
+        w_all = 0.0
+    return {"n_settled": n, "n_walk_forward": len(gains), "gain_vs_market_ci": ci,
+            "walk_forward_gain": fmean(gains) if gains else None,
+            "weights": {"model": w_all, "network": 0.0, "market": 1 - w_all}}
 
 
-def build_gates(history: dict, con: sqlite3.Connection, min_train: int, min_samples: int) -> dict:
+
+def build_gates(history: dict, con: sqlite3.Connection, min_train: int,
+                history_evidence: dict | None = None) -> dict:
     spread = spread_walk_forward(history, min_train)
-    ci = spread["gain_vs_market_ci"]
-    sp_ok = bool(ci and ci[0] > 0)
-    gates = {
+    score, market_score = spread.get("final_logloss"), spread.get("market_logloss")
+    if score is None or market_score is None:
+        weights = {"model": 0.5, "network": 0.0, "market": 0.5}
+    elif score >= market_score:
+        weights = {"model": 0.0, "network": 0.0, "market": 1.0}
+    else:
+        weights = spread["weights"]
+    return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "method": "walk-forward by season (spread, history) / expanding window (ledger); actionable iff lower 95% "
-                  "bootstrap bound of log-loss gain vs de-vigged market > 0",
-        "min_settled_samples": min_samples,
+        "method": "season-by-season spread evaluation and expanding-window market fitting",
+        "history_evidence": history_evidence,
         "markets": {
-            "spread": {"actionable": sp_ok, "weights": spread["weights"], "evidence": spread,
-                       "reason": "walk-forward log-loss gain over market is credibly positive" if sp_ok else
-                       f"walk-forward on {spread['n_oos']} games: gain vs market CI {[round(c, 5) for c in ci] if ci else None}"
-                       " is not above zero"},
-            "total": ledger_gate(con, "total", min_samples),
-            "moneyline": ledger_gate(con, "moneyline", min_samples),
-            "player_prop": {"actionable": False, "reason": "no real prop lines from a free source; nothing to calibrate against"},
+            "spread": {"weights": weights, "evidence": spread},
+            "total": fit_market_weights(con, "total"),
+            "moneyline": fit_market_weights(con, "moneyline"),
         },
     }
-    return gates
 
 
 def write_json(path: str | Path, data: dict) -> None:
@@ -303,3 +331,26 @@ def summarize_ledger(con: sqlite3.Connection) -> dict:
     return out
 
 
+
+
+def record_weekly_evaluation(con: sqlite3.Connection, evaluation: dict) -> str:
+    import hashlib
+    now = datetime.now(timezone.utc)
+    year, week, _ = now.isocalendar()
+    engine_hash = hashlib.sha256(Path(__file__).with_name('engine.py').read_bytes()).hexdigest()
+    weights = {market: data.get('weights') for market, data in (evaluation.get('markets') or {}).items()}
+    model_version = hashlib.sha256(json.dumps({'engine':engine_hash,'weights':weights},sort_keys=True,default=float).encode()).hexdigest()
+    identity = hashlib.sha256(f'{year}-W{week:02d}|{model_version}'.encode()).hexdigest()
+    rows = con.execute("""SELECT market,COUNT(*),SUM(result='W'),SUM(result='L'),SUM(result='P'),
+        SUM(profit),AVG(clv) FROM predictions WHERE graded=1 GROUP BY market""").fetchall()
+    measured = {r[0]:{'count':r[1],'wins':r[2] or 0,'losses':r[3] or 0,'pushes':r[4] or 0,
+                       'units':r[5] or 0.,'clv':r[6]} for r in rows}
+    con.execute("""CREATE TABLE IF NOT EXISTS weekly_model_evaluations (
+        evaluation_id TEXT PRIMARY KEY,week TEXT NOT NULL,model_version TEXT NOT NULL,
+        measured_at TEXT NOT NULL,metrics_json TEXT NOT NULL)""")
+    metrics = {'graded_picks':measured,'walk_forward':evaluation}
+    con.execute("""INSERT INTO weekly_model_evaluations VALUES (?,?,?,?,?) ON CONFLICT(evaluation_id)
+        DO UPDATE SET measured_at=excluded.measured_at,metrics_json=excluded.metrics_json""",
+        (identity,f'{year}-W{week:02d}',model_version,now.isoformat(),json.dumps(metrics,sort_keys=True,default=float)))
+    con.commit()
+    return identity

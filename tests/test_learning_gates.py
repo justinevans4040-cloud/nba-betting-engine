@@ -34,14 +34,12 @@ class BooksTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
-    def test_non_actionable_market_stakes_zero(self):
-        gates = {"markets": {m: {"actionable": False, "reason": "uncalibrated"} for m in
-                             ("spread", "total", "moneyline", "player_prop")}}
+    def test_closed_market_evidence_does_not_withhold_picks(self):
+        gates = {"markets": {m: {"actionable": False} for m in ("spread", "total", "moneyline")}}
         r = LineForgeNBA(EngineConfig(gates=gates)).analyze(SAMPLE, bankroll=1000)
-        for m in ("spread", "total", "moneyline"):
-            self.assertEqual(r[m]["stake"], 0.0)
-            if r[m]["pick"] != "PASS":
-                self.assertEqual(r[m]["status"], "NOT_ACTIONABLE")
+        for market in ("spread", "total", "moneyline"):
+            self.assertNotEqual(r[market]["pick"], "PASS")
+            self.assertNotIn("status", r[market])
 
     def test_actionable_quarter_kelly_capped_at_five_percent(self):
         gates = {"markets": {"moneyline": {"actionable": True, "reason": "ok",
@@ -108,14 +106,35 @@ class LedgerTests(unittest.TestCase):
         later = dict(picks, as_of="2026-11-18T23:30:00+00:00")
         later["games"][0]["report"]["spread"]["home_cover_pct"]["market_no_vig"] = 55.0
         L.record(con, later, 1000.0)
-        L.settle(con, {"1": {"home_score": 110, "away_score": 100}})
+        L.record(con, later, 1000.0)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM predictions").fetchone()[0], 2)
+        finals = {"1": {"home_score": 110, "away_score": 100}}
+        L.settle(con, finals)
+        from unittest.mock import patch
+        from odin_nba.closing_lines import refresh_closes
+        close = {"provider":"Book", "home_line":-4.5,"home_spread":-110,"away_spread":-110,
+                 "home_ml":-150,"away_ml":130,"total_line":210.5,"over":-110,"under":-110}
+        with patch('odin_nba.closing_lines.fetch_close',return_value=close):
+            self.assertEqual(refresh_closes(con, finals),1)
+        rows = con.execute("SELECT cycle_at, graded, result, profit, clv FROM predictions ORDER BY cycle_at").fetchall()
+        self.assertEqual(rows[0][1], 0)
+        self.assertEqual(rows[1][1:3], (1, "W"))
+        self.assertAlmostEqual(rows[1][3], 100 / 110)
+        self.assertAlmostEqual(rows[1][4], (1 + 100 / 110) * 0.5 - 1)
+        identity = L.record_weekly_evaluation(con, {"markets":{"spread":{"weights":{"model":.5}}}})
+        stored = con.execute("SELECT metrics_json FROM weekly_model_evaluations WHERE evaluation_id=?", (identity,)).fetchone()
+        metrics = __import__('json').loads(stored[0])
+        self.assertEqual(metrics['graded_picks']['spread']['wins'], 1)
+        self.assertEqual(L.record_weekly_evaluation(con, {"markets":{"spread":{"weights":{"model":.5}}}}), identity)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM weekly_model_evaluations").fetchone()[0], 1)
         res, profit, clv = con.execute("SELECT result, profit, clv_ev FROM recommendations").fetchone()
         self.assertEqual(res, "W")
         self.assertAlmostEqual(profit, 22.73, places=2)
         self.assertAlmostEqual(clv, (1 + 100 / 110) * 0.55 - 1, places=6)
-        gate = L.ledger_gate(con, "spread", min_samples=50)
-        self.assertFalse(gate["actionable"])
-        self.assertIn("1 settled", gate["reason"])
+        gate = L.fit_market_weights(con, "spread")
+        self.assertEqual(gate["n_settled"], 1)
+        self.assertEqual(gate["weights"]["model"], 0.5)
+        self.assertEqual(gate["weights"]["market"], 0.5)
 
     def test_postgame_prices_not_recorded(self):
         con = L.connect(":memory:")

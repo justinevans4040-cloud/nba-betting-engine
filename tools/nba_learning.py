@@ -51,7 +51,10 @@ def cmd_record(a, cfg):
 
 def cmd_settle(a, cfg):
     with L.connect(a.data_root / "nba_ledger.sqlite3") as con:
-        r = L.settle(con, finals_from_cache(a.data_root / "schedule-cache-current.json"))
+        finals = finals_from_cache(a.data_root / "schedule-cache-current.json")
+        r = L.settle(con, finals)
+        from odin_nba.closing_lines import refresh_closes
+        r["closing_lines"] = refresh_closes(con, finals)
         r["ledger"] = L.summarize_ledger(con)
         return r
 
@@ -59,9 +62,15 @@ def cmd_settle(a, cfg):
 def cmd_gates(a, cfg):
     hist = load_history_csv(a.history)
     with L.connect(a.data_root / "nba_ledger.sqlite3") as con:
-        g = L.build_gates(hist, con, int(cfg["min_train_games"]), int(cfg["min_settled_samples"]))
+        ev_path = a.data_root / "calibration" / "nba_history_scorecard.json"
+        try:
+            evidence = json.loads(ev_path.read_text()) if ev_path.is_file() else None
+        except (OSError, ValueError):
+            evidence = None
+        g = L.build_gates(hist, con, int(cfg["min_train_games"]), history_evidence=evidence)
+        L.record_weekly_evaluation(con, g)
     L.write_json(a.data_root / "calibration" / "nba_market_gates.json", g)
-    return {m: {"actionable": v["actionable"], "reason": v["reason"]} for m, v in g["markets"].items()}
+    return {m: {"weights": v.get("weights"), "n_settled": v.get("n_settled")} for m, v in g["markets"].items()}
 
 
 def cmd_health(a, cfg):
@@ -69,8 +78,6 @@ def cmd_health(a, cfg):
     picks_p = a.data_root / "picks" / "latest.json"
     gates_p = a.data_root / "calibration" / "nba_market_gates.json"
     research_p = a.data_root / "research" / "latest.json"
-    if not gates_p.is_file():
-        alerts.append("calibration gates file missing: every market is non-actionable")
     if research_p.is_file():
         r = json.loads(research_p.read_text())
         alerts += [f"data: {x}" for x in r.get("data_health_alerts") or []]

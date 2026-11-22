@@ -85,15 +85,6 @@ def _price_slate(
             continue
         try:
             report = engine.analyze(game, bankroll=bankroll)
-            fresh = game.get("freshness") or {}
-            if not fresh.get("verified"):
-                # Inputs were refreshed and are still incomplete: show the
-                # numbers, stake nothing, and say why.
-                for m in ("spread", "total", "moneyline"):
-                    sec = report.get(m)
-                    if sec and sec.get("pick") not in (None, "PASS"):
-                        sec.update(stake=0.0, actionable=False, status="NOT_ACTIONABLE",
-                                   gate_reason="inputs incomplete after refresh")
             ok += 1
             priced.append(
                 {
@@ -131,9 +122,6 @@ def _price_slate(
         "bankroll": bankroll,
         "kelly_fraction": cfg.kelly_fraction,
         "max_bankroll_pct": cfg.max_bankroll_pct,
-        "gates": {m: {"actionable": v.get("actionable"), "reason": v.get("reason")}
-                  for m, v in (gates.get("markets") or {}).items()},
-        "gates_generated_at": gates.get("generated_at"),
         "data_health_alerts": pack.get("data_health_alerts") or [],
         "priced_ok": ok,
         "priced_fail": fail,
